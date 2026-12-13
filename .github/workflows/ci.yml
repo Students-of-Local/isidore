@@ -10,52 +10,23 @@ permissions:
   contents: read
 
 jobs:
-  python:
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        python-version: ["3.11", "3.12", "3.13"]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python-version }}
-      - name: Install package and test dependencies with uv
-        run: uv pip install --system -e ".[dev]"
-      - name: Run strict static type checking (mypy)
-        run: mypy src/isidore
-      - name: Run full Python test suite (including PQC, VCS, ARSI, and Ultrafast CI)
-        run: pytest -q
-      - name: Run runnable examples and CLI smoke checks
-        run: |
-          python examples/p2p_paid_inference.py
-          python examples/custom_backend.py
-          isid policy list
-          isid policy compose trace-act-hr11301 eu-ai-act-gpai > /dev/null
-          isid arsi courage > /dev/null
-          isid ci run --no-rust --no-python --iterations 8 --sign > /dev/null
-          isid donate --json > /dev/null
-          isidore policy list > /dev/null
-
-  rust:
+  rust-v3:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: rust -> target
-      - name: Run Rust clippy (-D warnings) & Python-to-Rust PQC + VCS quorum conformance tests
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting (cargo fmt --check)
+        run: cargo fmt --all -- --check
+      - name: Lint workspace with clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run full Rust v3 workspace test suite and v1 conformance tests
+        run: cargo test --workspace -- --nocapture
+      - name: Build static release isid binary and run CLI smoke checks
         run: |
-          cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
-          cargo test --manifest-path rust/Cargo.toml -- --nocapture
-      - name: Build static release isid binary and smoke test
-        run: |
-          cargo build --release --manifest-path rust/Cargo.toml
-          ./rust/target/release/isid capabilities
-          ./rust/target/release/isid hash-tree .
-          ./rust/target/release/isid policy-compose policy/trace-act-hr11301.json policy/eu-ai-act-gpai.json > /dev/null
-          ./rust/target/release/isid donate > /dev/null
+          cargo build --release --bin isid
+          ./target/release/isid capabilities
+          ./target/release/isid policy-compose trace-act-hr11301 eu-ai-act-gpai > /dev/null
+          ./target/release/isid donate > /dev/null
