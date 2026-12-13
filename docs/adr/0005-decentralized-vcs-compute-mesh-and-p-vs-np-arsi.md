@@ -1,6 +1,6 @@
 # ADR 0005: Decentralized VCS, Compute/LoRA Mesh, Pi Harness, and P-vs-NP ARSI
 
-- **Status:** Accepted (v0.5.0)
+- **Status:** Superseded by [ADR 0006](0006-v3-pure-rust-post-quantum-rewrite.md) (v3.0.0)
 - **Date:** 2026-12-10
 
 ## Context

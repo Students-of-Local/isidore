@@ -1,63 +1,91 @@
 # Architecture
 
-Isidore separates AI model distribution into four orthogonal layers
-so identity verification never touches model weights or peer logs.
+Isidore v3 separates AI artifact distribution, compliance enforcement, and
+encrypted inference into eight pure-Rust crates (`#![forbid(unsafe_code)]`,
+`#![deny(clippy::all)]`) compiled into a single static `isid` binary. Identity
+verification never touches model weights or peer logs.
 
-## 1. Content-Addressed Store (`isidore.store`)
+## 1. Post-Quantum Cryptography (`crates/isidore-crypto`)
 
-When a publisher packs a model directory or weight file:
+- **Signatures:** Strict Ed25519 (`verify_strict`), NIST FIPS 204 `ml-dsa-65`,
+  and Hybrid `ed25519+ml-dsa-65`.
+- **Hybrid KEM:** X-Wing (`X25519 + NIST FIPS 203 ML-KEM-768`) combined with
+  `HKDF-SHA3-256` and `AES-256-GCM`, with signed, TTL-capped KEM advertisements.
+- **Hashing and Merkle trees:** Parallel `blake3` (default for v3) plus
+  agile `sha256`, `sha3_256`, `blake2b`, `sha512`, and `sha3_512`. Domain-separated
+  binary Merkle trees (`0x00 || leaf`, `0x01 || left || right`) and canonical JSON
+  interoperate byte-for-byte with [spec/conformance_v1.json](../spec/conformance_v1.json).
+- **Secret hygiene:** Private keys live in `zeroize::Zeroizing` buffers; the
+  local encrypted vault derives RAM-only keys with bounded Argon2id
+  (`m_cost=65536`, `t_cost=3`) authenticated via AAD and writes mode `0600`
+  files with `sync_data()`.
 
-1. `security.inspect_weight_file_safety` scans every file by extension
-   and magic bytes, rejecting Python pickle headers (`0x80 0x02..0x05`)
-   and PyTorch ZIP archives containing `.pkl` entries.
-2. Each safe file is split into fixed-size chunks (default 1 MiB) and
-   stored at `chunks/<sha256[:2]>/<sha256>`.
-3. `crypto.compute_merkle_root` computes a domain-separated binary
-   SHA-256 Merkle root (`0x00 || leaf` for leaves, `0x01 || left || right`
-   for interior nodes).
-4. The manifest (`.ism.json`) records metadata, file entries, chunk
-   hashes, and an optional Ed25519 publisher signature.
+## 2. Deep Structural Malware Scanner (`crates/isidore-scanner`)
 
-## 2. Adaptive Policy Engine (`isidore.policy`)
+Every packed or assembled artifact is scanned fail-closed:
 
-`evaluate_manifest` classifies every model purely from its manifest and
-an active JSON rulepack:
+- Rejects symlinks, non-regular files, executable magics (ELF, PE/MZ, Mach-O,
+  WASM, shebang), Python pickle protocols 2 through 5, compressed containers
+  (GZIP, BZIP2, XZ, ZSTD, TAR), and unsafe weight extensions.
+- Validates `.safetensors` headers (16 MiB cap, contiguous offset coverage from
+  0, inter-tensor and trailing gap magic probes), `.gguf` headers (8 MiB head
+  plus 64 KiB tail including ZIP EOCD polyglots), `.onnx` external-data paths,
+  `.json` configs (recursive decoded string SSTI and markdown beacon checks),
+  and ZIP archives (4096-entry cap with 16-byte decompressed member probes).
+- `scan_artifact_deep_as` dispatches format checks by logical manifest path
+  even when inspecting `.tmp` staging files before atomic rename.
 
-- `open`: Below capability thresholds and outside covered origins and
-  categories. Transfers require no attestation and write no PII.
-- `covered`: Meets or exceeds a threshold, originates in a covered
-  jurisdiction, carries a covered category tag, or lacks required
-  metadata under fail-closed mode. Requires a verified
-  `ComplianceAttestationToken`.
-- `blocked`: Contains unsafe weight formats, or is refused locally by a
-  policy such as `open-local-only`.
+## 3. Adaptive Policy Lattice, Attestations, and Ledger (`crates/isidore-policy`)
 
-## 3. Zero-PII Attestations and Ledger (`isidore.attestation`)
+- **Policy lattice (`rulepack.rs`):** Composes embedded or custom JSON rulepacks
+  (`trace-act-hr11301`, `eu-ai-act-gpai`, `open-local-only`, `strict-zero-trust`)
+  using commutative strictest-wins rules and classifies models into `open`,
+  `covered`, or `blocked` (failing closed on missing or non-finite metadata).
+- **Zero-PII attestations (`attestation.rs`):** Off-band Identity Attestation
+  Providers sign short-lived `ComplianceAttestationToken` payloads carrying only
+  opaque IDs and salted `subject_commitment` digests. Forbidden PII keys are
+  rejected recursively at any depth.
+- **Durable WAL state (`attestation.rs`, `ledger.rs`):** `SqliteRevocationStore`
+  enforces O(1) indexed point lookups for revoked tokens, issuers, and
+  publishers. `ReceiptLedger` records hash-chained zero-PII compliance receipts
+  using `OsRng` IDs in SQLite WAL mode.
 
-A regulated Identity Attestation Provider (IAP) verifies a user off-band
-and mints a short-lived Ed25519 `ComplianceAttestationToken` containing:
+## 4. Parallel Content-Addressed Store (`crates/isidore-store`)
 
-- `token_id`: unique random identifier
-- `issuer_id` and `key_id`: public key lookup in `TrustedIssuerRegistry`
-- `assurance_level`: `kyc_l1`, `kyc_l2`, or `institutional`
-- `jurisdiction_cleared`: boolean clearance flag
-- `subject_commitment`: SHA-256 over a fresh 32-byte salt and the
-  off-band subject handle (unlinkable across transfers)
-- `scopes`, `issued_at`, `expires_at`, and `signature`
+- Streams source files in bounded batches, hashes chunks across a Rayon pool
+  (4 MiB default chunks, `blake3` default), writes chunks atomically with
+  `sync_data()` to `chunks/<digest[:2]>/<digest>`, and indexes manifests in
+  SQLite WAL (`state/manifests.sqlite3`).
+- `put_chunk` heals corrupted or truncated blobs; `assemble_model` re-verifies
+  signatures, revocations, chunk hashes, full-file digests, and runs
+  `scan_artifact_deep_as` before atomic rename via `safe_resolve_under`.
 
-Peers verify the token offline without contacting the IAP. For covered
-transfers, the peer appends an entry to `state/receipts.jsonl` chained
-by `prev_hash -> entry_hash`. No personal data enters the ledger.
+## 5. Hardened Transport, SSRF Defense, and Sentinel (`crates/isidore-net`)
 
-## 4. Decentralized P2P Swarm (`isidore.swarm`)
+- Outbound clients use `build_pq_http_client`: TLS 1.3 preferring
+  `X25519MLKEM768` (`rustls` + `aws-lc-rs`) with `webpki-roots`, redirects
+  disabled, streaming `read_bounded_bytes` caps, and connect-time
+  `SsrfSafeResolver` blocking private, loopback, link-local, metadata, and
+  special-use IPv4/IPv6 ranges (including NAT64).
+- `--proxy socks5://...` is normalized to `socks5h://...` so `.onion` and peer
+  hostnames always resolve remotely (`ATYP=0x03`) with zero local DNS leaks.
+- `BoundedSentinel` caps per-source memory in an O(1) LRU cache keyed by
+  rotating BLAKE3 hashes in RAM only and issues BLAKE3 PoW challenges on
+  Tor-safe loopback.
+- `PeerGossipTable` verifies signatures lock-free before acquiring the SQLite
+  mutex, pins existing peer keys, and blocks future-timestamp Sybil eviction.
 
-- `SwarmNode` serves `/v1/health`, `/v1/peers`, `/v1/models`,
-  `/v1/manifests/{ref}`, and `/v1/chunks/{merkle_root}/{chunk_sha256}`.
-- Chunk requests for `covered` models without a valid `X-Isidore-Attestation`
-  header receive HTTP `403` and zero weight bytes.
-- `SwarmClient` expands seed peers via Peer Exchange (`/v1/peers`),
-  fetches chunks in parallel across peers, verifies every chunk hash on
-  arrival, quarantines any peer returning invalid bytes, and retries
-  from honest peers.
-- Optional `--proxy socks5h://127.0.0.1:9050` routes connections through
-  Tor or any RFC 1928 SOCKS5h proxy with remote DNS resolution.
+## 6. Audited Servers, Payments, and CLI (`crates/isidore-payments`, `crates/isidore-server`, `crates/isidore-cli`)
+
+- **Swarm node and client (`swarm.rs`):** `axum`/`hyper` HTTP/2 server (with
+  optional PQ TLS 1.3 via `bind_tls`), `GlobalConcurrencyLimitLayer`, bounded
+  bodies/timeouts, `spawn_blocking` isolation, pinned manifest fetch, corrupt
+  peer quarantine, and multi-peer chunk striping.
+- **Encrypted paid inference (`inference.rs`, `isidore-payments`):** Signed
+  HTTP 402 quotes with EIP-681 URIs, chain-pinned EVM JSON-RPC verification
+  (router `Paid` events and byte-aligned calldata binding), atomic SQLite
+  replay protection, and authenticated X-Wing E2EE (reply KEM key and 32-byte
+  nonce inside AEAD, bound response AAD, and provider response signature).
+- **OpenAI privacy gateway (`gateway.rs`):** Local `OPENAI_BASE_URL` proxy with
+  fail-closed `max_spend_atomic = 0` default, pinned remote E2EE by default,
+  and local attestation enforcement.
