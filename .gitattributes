@@ -1,0 +1,2 @@
+crates/**/*.rs linguist-detectable=true
+scripts/*.sh linguist-vendored
