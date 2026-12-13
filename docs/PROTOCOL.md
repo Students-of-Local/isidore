@@ -1,28 +1,25 @@
-# Isidore Wire Protocol Specification (v1)
+# Isidore Wire Protocol Specification (v1 / v3 Rust Implementation)
 
-This specification defines the exact HTTP/1.1, cryptographic, post-quantum,
-and JSON contracts for **Isidore Protocol v1** so implementations in
-Python (`src/isidore/`), Rust (`rust/`), Go, TypeScript, or Swift
-interoperate byte-for-byte.
+This specification defines the HTTP/2 and HTTP/1.1, cryptographic, post-quantum,
+and JSON wire contracts for **Isidore Protocol v1**, implemented in the pure-Rust
+v3 workspace (`crates/`).
 
-Cross-language conformance vectors live in [spec/conformance_v1.json](../spec/conformance_v1.json)
-and are verified in CI by both Python `pytest` and Rust `cargo test`.
+Cross-language conformance vectors live in
+[spec/conformance_v1.json](../spec/conformance_v1.json) and are verified in CI
+by `cargo test --workspace` (`crates/isidore-cli/tests/conformance_v1.rs`).
 
 ## 1. Transport, Privacy, and Versioning
 
-- **Transport:** HTTP/1.1 over TCP or TLS 1.2+ (`http://` or `https://`;
-  TLS 1.3 with hybrid `X25519MLKEM768` negotiated automatically on OpenSSL
-  3.5+ servers), directly or tunneled over RFC 1928 SOCKS5h (`ATYP=0x03`
-  remote DNS resolution, compatible with Tor `.onion` services).
-- **Anti-fingerprinting:** Clients send neutral `User-Agent: Isidore/1`
-  and shuffle missing chunk download order across peers. Servers log zero
-  client IPs, zero prompts, and return sanitized error codes with zero stack
-  or filesystem path leakage.
-- **Chunked transfer encoding:** Clients MUST support both `Content-Length`
-  and RFC 9112 `Transfer-Encoding: chunked` responses so peers work behind
-  Nginx, Caddy, Cloudflare, and caching relays.
+- **Transport:** HTTP/2 and HTTP/1.1 over TCP or PQ TLS 1.3 (`rustls` +
+  `aws-lc-rs`, preferring `X25519MLKEM768` with `webpki-roots`), directly or
+  tunneled over RFC 1928 SOCKS5h (`ATYP=0x03` remote DNS resolution, compatible
+  with Tor `.onion` services). Outbound clients normalize `socks5://` to
+  `socks5h://`, disable HTTP redirects, bound streaming response bodies, and
+  enforce connect-time `SsrfSafeResolver` checks when direct.
+- **Zero-PII responses:** Servers log zero client IPs and zero prompts, and
+  return sanitized error codes with zero stack or filesystem path leakage.
 - **Standard response headers:**
-  - `X-Isidore-Protocol: 1`
+  - `X-Isidore-Protocol: 1` (swarm) or `X-Isidore-Gateway: openai-compat-v3` (gateway)
   - `X-Content-Type-Options: nosniff`
   - `Cache-Control: no-store`
 - **Schema compatibility:** Manifests carry `schema_version` (`"<major>.<minor>"`).
@@ -34,90 +31,89 @@ and are verified in CI by both Python `pytest` and Rust `cargo test`.
 - **Canonical JSON:** UTF-8 JSON with sorted object keys, zero whitespace
   separators (`","`, `":"`), and ASCII escaping (`ensure_ascii=true`).
 - **Hash Algorithms (`hash_alg`):**
-  - Default: `sha256` (256-bit / 64 hex chars)
-  - Optional agile / post-quantum: `sha3_256` (64 hex), `blake2b` (256-bit /
-    64 hex), `sha512` (128 hex), `sha3_512` (128 hex; 256-bit PQ preimage
-    security under Grover's algorithm).
+  - Default for v3 packing: `blake3` (256-bit / 64 hex chars, parallelized)
+  - Wire v1 default when omitted: `sha256` (64 hex chars)
+  - Additional agile / PQ options: `sha3_256` (64 hex), `blake2b` (64 hex),
+    `sha512` (128 hex), `sha3_512` (128 hex; 256-bit PQ preimage security).
   - Unknown `hash_alg` MUST fail closed (`UNSUPPORTED_ALGORITHM`).
 - **Signature Algorithms (`sig_alg`):**
-  - `ed25519` (default): raw 32-byte private key, 32-byte public key, 64-byte
-    signature, base64-encoded.
-  - `ml-dsa-65` (NIST FIPS 204 Pure ML-DSA-65, empty context `""`): raw
-    32-byte seed, 1,952-byte public key, 3,309-byte signature, base64-encoded.
-  - `ed25519+ml-dsa-65` (Hybrid classical + post-quantum): exact fixed-width
+  - `ed25519`: raw 32-byte private key, 32-byte public key, 64-byte signature,
+    base64-encoded, verified with `verify_strict` (rejecting small-order keys).
+  - `ml-dsa-65` (NIST FIPS 204 ML-DSA-65, empty context `""`): raw 32-byte
+    seed, 1,952-byte public key, 3,309-byte signature, base64-encoded.
+  - `ed25519+ml-dsa-65` (Hybrid classical + post-quantum): fixed-width
     concatenation `ed25519 || ml-dsa-65` (64-byte private seed pair, 1,984-byte
-    public key, 3,373-byte signature). Both signatures MUST verify.
+    public key, 3,373-byte signature). Both halves MUST verify strictly.
   - Non-default `hash_alg` and `sig_alg` are bound inside `signable_payload()`
     to prevent algorithm-downgrade stripping. Unknown `sig_alg` MUST fail closed.
+- **Hybrid Post-Quantum KEM (`kem_alg`):**
+  - `xwing-x25519-ml-kem-768`: X-Wing (`X25519 + NIST FIPS 203 ML-KEM-768`)
+    with `HKDF-SHA3-256` and `AES-256-GCM`.
+  - Providers publish signed `SignedKemAdvertisement` records capped at
+    `MAX_KEM_ADVERTISEMENT_TTL_SECONDS = 86_400`.
+  - Encrypted inference requests place `reply_kem_public_key_b64`,
+    `reply_kem_alg`, and a 32-byte hex `request_nonce` inside the AEAD request
+    payload (`isidore:infer:req:v3`). Responses are signed over
+    `(request_nonce, response)` by the provider identity key and sealed under
+    `isidore:infer:resp:v3:{request_nonce}:{reply_kem_public_key_b64}`.
 - **Domain-Separated Binary Merkle Tree:**
   - Leaf hash: `H(0x00 || raw_chunk_digest_bytes)`
   - Interior node: `H(0x01 || left_bytes || right_bytes)` (odd tail duplicated)
   - Empty tree: `H("isidore:merkle:empty")`
 - **Blinded Subject Commitment:**
-  `H("isidore:subject:v1:" || 32_random_salt_bytes || ":" || subject_handle)`
-  producing a 64-char (`sha256`/`sha3_256`/`blake2b`) or 128-char (`sha512`/`sha3_512`)
-  hex digest.
+  `H("isidore:subject:v1:" || 32_random_salt_bytes || ":" || subject_handle)`.
 
 ## 3. Headers
 
-| Header | Max Decoded Size | Encoding | Purpose |
-| --- | --- | --- | --- |
-| `X-Isidore-Protocol` | 16 B | ASCII integer (`1`) | Wire protocol version |
-| `X-Isidore-Attestation` | 16 KiB | URL-safe base64 canonical JSON | Zero-PII `ComplianceAttestationToken` (sized for ML-DSA-65 and hybrid PQ tokens) |
-| `X-Isidore-Payment-Proof` | 16 KiB | URL-safe base64 canonical JSON | `CryptoPaymentProof` (`onchain_tx` or `signed_voucher`) for HTTP 402 inference |
-| `X-Isidore-Seeder-Proof` | 16 KiB | URL-safe base64 canonical JSON | Short-lived signed `SeederMaskProof` proving verified seeder trust for anti-leech priority |
-| `X-Isidore-PoW-Solution` | 64 B | ASCII hex nonce | Lightweight SHA-256 hashcash solution answering `429 POW_CHALLENGE_REQUIRED` |
-| `X-Isidore-Encrypted` | 1 B | ASCII `1` | Marks request/response body as Hybrid `X25519+ML-KEM-768` + `AES-256-GCM` E2EE envelope |
+| Header | Encoding | Purpose |
+| --- | --- | --- |
+| `X-Isidore-Protocol` | ASCII `1` | Wire protocol version |
+| `X-Isidore-Attestation` | URL-safe base64 canonical JSON (24 KiB pre-decode cap) | Zero-PII `ComplianceAttestationToken` |
+| `X-Isidore-Payment-Proof` | URL-safe base64 canonical JSON | `CryptoPaymentProof` (`onchain_tx` or `signed_voucher`) for HTTP 402 inference |
+| `X-Isidore-Invoice` | URL-safe base64 canonical JSON (or JSON) | Provider-signed `InferenceInvoice` enabling stateless HTTP 402 settlement after cache eviction |
+| `X-Isidore-PoW-Solution` | ASCII hex nonce | BLAKE3 PoW solution answering `429 POW_CHALLENGE_REQUIRED` |
+| `X-Isidore-Encrypted` | ASCII `1` | Marks inference request/response as X-Wing + `AES-256-GCM` E2EE envelope |
+| `X-Isidore-Merkle-Proof` | JSON array of `[side, sibling_hex]` | Returned on chunk responses when `?proof=1` is requested |
 
-HTTP request header budget is 32 KiB to accommodate combined post-quantum
-attestation and payment headers cleanly.
-
-## 4. Swarm Endpoints (`SwarmNode`)
+## 4. Swarm Endpoints (`crates/isidore-server/src/swarm.rs`)
 
 | Method | Route | Response |
 | --- | --- | --- |
-| `GET` | `/v1/health` | `200` node status, `policy_id`, counts, `zero_pii_logging: true` |
-| `GET` | `/v1/capabilities` | `200` `protocol_versions`, `schema_major`, `hash_algorithms`, `signature_algorithms`, `post_quantum_native`, `policy_id`, `revocation_enforced` |
-| `GET` | `/v1/peers` | `200` `{"peers": ["https://..."]}` for decentralized PEX |
-| `GET` | `/v1/leaderboard` | `200` zero-PII ranked pseudonymous seeder trust leaderboard |
-| `GET` | `/v1/vcs/head` | `200` decentralized VCS branch tip, commit count, and M-of-N governance state |
-| `GET` | `/v1/compute/offers` | `200` signed bounded GPU/LoRA/CI compute slice offers |
-| `GET` | `/v1/arsi/tasks` | `200` decentralized P-vs-NP ARSI self-improvement task board |
-| `GET` | `/v1/catalog` | `200` auto-grouped model/quant/LoRA families sectioned into `standardized_verified`, `community_trusted`, `untrusted_custom`, and `quarantined_slashed` |
-| `GET` | `/v1/swarms` | `200` active formed E2EE swarms (metadata only; zero plaintext messages or traces) |
+| `GET` | `/v1/health` | `200` node status, `policy_id`, counters, `zero_pii_logging: true` |
+| `GET` | `/v1/capabilities` | `200` `protocol_versions`, `schema_major`, `hash_algorithms`, `signature_algorithms`, `kem_algorithms`, `pq_tls_kx_groups`, `tls_enabled`, `post_quantum_native`, `policy_id`, `revocation_enforced` |
 | `GET` | `/v1/models` | `200` catalog with `merkle_root`, `tier`, `attestation_required` |
-| `GET` | `/v1/manifests/{ref}` | `200` signed `.ism.json` manifest by `merkle_root` or `model_id` |
-| `GET` | `/v1/chunks/{merkle_root}/{chunk_sha256}` | `200` raw chunk bytes (`403` if `covered` without valid non-revoked CAT) |
-| `GET` | `/v1/ci/info` | `200` verifier ID, signing key, and Hybrid PQ KEM public key (`x25519+ml-kem-768`) |
-| `POST` | `/v1/ci/verify` | `200` sealed `EncryptedEnvelope` containing Hybrid PQ `CIAttestation` (`426` on plaintext, `503` when paused) |
-| `GET` | `/v1/vcs/head` | `200` decentralized VCS tip, full commit history, current & genesis governance |
-| `GET` | `/v1/vcs/commits/{commit_hash}` | `200` signed `VcsCommit` JSON with M-of-N maintainer signatures and K-of-M CI attestations |
-| `GET` | `/v1/vcs/blobs/{digest}` | `200` raw content-addressed source blob bytes |
-| `POST` | `/v1/swarms/relay` | `200` zero-knowledge blind relay accepting ciphertext-only `EncryptedSwarmMessage` envelopes |
-| `GET` | `/v1/swarms/relay/{swarm_id}` | `200` ciphertext-only relayed messages for `swarm_id` (relay holds zero group keys) |
+| `GET` | `/v1/manifests/{ref}` | `200` signed manifest JSON by `merkle_root` or `model_id` |
+| `GET` | `/v1/chunks/{merkle_root}/{chunk_digest}` | `200` raw chunk bytes (optional `?proof=1`, `403` if `covered` without valid non-revoked CAT) |
 | `GET` | `/v1/gossip/peers` | `200` live cryptographically signed `SignedPeerAnnouncement` records |
-| `POST` | `/v1/gossip/peers` | `200` verify and merge signed peer announcements (rejects forged, expired, or stale-`seq` records) |
+| `POST` | `/v1/gossip/peers` | `200` verify and merge signed peer announcements (lock-free verify, monotonic `seq`, Sybil cap) |
 
-## 5. P2P Inference Endpoints (`InferenceNode`)
+## 5. P2P Inference Endpoints (`crates/isidore-server/src/inference.rs`)
 
 | Method | Route | Response |
 | --- | --- | --- |
-| `GET` | `/v1/inference/health` | `200` status, `provider_public_key`, pricing schedule |
-| `GET` | `/v1/inference/capabilities` | `200` protocol/schema versions, hash & signature algorithms, `post_quantum_native`, payment methods, supported assets & EVM chain IDs, `revocation_enforced` |
+| `GET` | `/v1/inference/health` | `200` status, `provider_public_key`, freshly signed `SignedKemAdvertisement`, `e2ee_supported`, pricing |
+| `GET` | `/v1/inference/capabilities` | `200` protocol/schema versions, hash/signature/KEM algorithms, payment methods, assets, chains, `revocation_enforced` |
 | `GET` | `/v1/inference/models` | `200` hosted models with `merkle_root`, tier, pricing |
-| `POST` | `/v1/inference/quote` | `200` signed `InferenceInvoice` with `eip681_uri` |
-| `POST` | `/v1/inference/completions` | `200` completion (`403` on missing/invalid/revoked CAT, `402` on missing/invalid/replayed payment) |
+| `POST` | `/v1/inference/quote` | `200` signed `InferenceInvoice` with `eip681_uri`, `min_block_number`, and `invoice_hash` |
+| `POST` | `/v1/inference/completions` | `200` completion (`426` if E2EE required, `403` on missing/invalid/revoked CAT, `402` on missing/invalid/replayed payment) |
 
-## 6. Stable Error Codes (`ErrorCode`)
+## 6. OpenAI Privacy Gateway Endpoints (`crates/isidore-server/src/gateway.rs`)
 
-Every non-200 JSON response returns `{"error": "<CODE>", ...}` using these
-stable identifiers:
+| Method | Route | Response |
+| --- | --- | --- |
+| `GET` | `/health` | `200` gateway status, remote E2EE state, counters |
+| `GET` | `/v1/models` | `200` OpenAI-formatted model list |
+| `POST` | `/v1/chat/completions` | `200` OpenAI chat completion via pinned X-Wing remote provider or verified local store |
+| `POST` | `/v1/completions` | `200` OpenAI legacy text completion |
+
+## 7. Stable Error Codes
+
+Non-200 JSON responses return `{"error": "<CODE>", ...}` using stable
+identifiers including:
 
 `COMPLIANCE_ATTESTATION_REQUIRED`, `ATTESTATION_INVALID`,
 `POLICY_BLOCKED`, `PAYMENT_REQUIRED`, `PAYMENT_INVALID`,
 `MANIFEST_NOT_FOUND`, `MODEL_NOT_FOUND`, `CHUNK_NOT_IN_MANIFEST`,
-`CHUNK_MISSING`, `INVALID_REQUEST`, `PAYLOAD_TOO_LARGE`,
-`UNSUPPORTED_ALGORITHM`, `UNSUPPORTED_SCHEMA`, `REVOKED`,
-`SPY_BOT_BLOCKED`, `POW_CHALLENGE_REQUIRED`, `LEECH_THROTTLED`,
-`NODE_PAUSED`, `ENCRYPTION_REQUIRED`,
-`ROUTE_NOT_FOUND`, `METHOD_NOT_ALLOWED`, `INTERNAL_ERROR`.
+`CHUNK_MISSING`, `BAD_REQUEST`, `PAYLOAD_TOO_LARGE`,
+`ENCRYPTION_REQUIRED`, `POW_CHALLENGE_REQUIRED`, `SPY_BOT_BLOCKED`,
+`SERVER_BUSY`, `ROUTE_NOT_FOUND`, `INTERNAL_ERROR`.
