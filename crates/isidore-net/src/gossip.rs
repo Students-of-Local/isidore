@@ -9,7 +9,7 @@
 //! signed records into a durable, bounded SQLite WAL table. Tampered, expired,
 //! SSRF-invalid or replayed records are rejected fail-closed.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -29,6 +29,13 @@ pub const ALLOWED_GOSSIP_SERVICES: &[&str] = &["models", "inference", "gossip"];
 
 /// Hard cap on the number of retained peer records.
 pub const MAX_GOSSIP_TABLE_SIZE: usize = 1024;
+
+/// Maximum live peers stored per normalized endpoint host.
+///
+/// `peer_id` is self-minted, so without a per-host cap one operator can fill
+/// the whole directory with fresh identities and lock every other peer out for
+/// the full seven-day TTL.
+pub const MAX_PEERS_PER_HOST: usize = 4;
 
 /// Maximum accepted announcement TTL: seven days.
 pub const MAX_GOSSIP_TTL_SECONDS: i64 = 7 * 86_400;
@@ -58,6 +65,13 @@ fn map_sql(err: rusqlite::Error) -> NetError {
 
 fn map_serde(err: serde_json::Error) -> NetError {
     NetError::Gossip(format!("gossip serialization error: {err}"))
+}
+
+/// The normalized host of a peer endpoint URL, used for the per-host Sybil cap.
+fn endpoint_host(endpoint_url: &str) -> Option<String> {
+    let url = url::Url::parse(endpoint_url).ok()?;
+    url.host_str()
+        .map(|host| host.trim_end_matches('.').to_ascii_lowercase())
 }
 
 /// A self-certified, monotonic peer and capability record.
@@ -386,6 +400,26 @@ impl PeerGossipTable {
             .map_err(map_sql)?;
         let cap = i64::try_from(MAX_GOSSIP_TABLE_SIZE).unwrap_or(i64::MAX);
 
+        // Live peers per normalized endpoint host, so a Sybil flood of fresh
+        // peer_ids from one operator cannot take over the directory.
+        let mut host_counts: HashMap<String, usize> = HashMap::new();
+        {
+            let mut stmt = tx
+                .prepare("SELECT announcement FROM peer_gossip")
+                .map_err(map_sql)?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(map_sql)?;
+            for row in rows {
+                let raw = row.map_err(map_sql)?;
+                if let Ok(stored) = serde_json::from_str::<SignedPeerAnnouncement>(&raw) {
+                    if let Some(host) = endpoint_host(&stored.endpoint_url) {
+                        *host_counts.entry(host).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+
         let mut accepted: usize = 0;
         for ann in verified {
             let existing: Option<(i64, String)> = tx
@@ -396,12 +430,11 @@ impl PeerGossipTable {
                 )
                 .optional()
                 .map_err(map_sql)?;
-            let is_new = existing.is_none();
-            if let Some((existing_seq, stored_raw)) = existing {
-                if i64::try_from(ann.seq).unwrap_or(i64::MAX) <= existing_seq {
+            if let Some((existing_seq, stored_raw)) = &existing {
+                if i64::try_from(ann.seq).unwrap_or(i64::MAX) <= *existing_seq {
                     continue;
                 }
-                let stored_public_key = serde_json::from_str::<SignedPeerAnnouncement>(&stored_raw)
+                let stored_public_key = serde_json::from_str::<SignedPeerAnnouncement>(stored_raw)
                     .map(|stored| stored.public_key_b64)
                     .unwrap_or_default();
                 if stored_public_key != ann.public_key_b64 {
@@ -412,6 +445,13 @@ impl PeerGossipTable {
                 // arrivals instead of evicting an established peer; otherwise
                 // a Sybil flood of fresh peer_ids with future timestamps could
                 // eclipse the honest view (peer_id is a self-minted key).
+                continue;
+            } else if endpoint_host(&ann.endpoint_url).is_some_and(|host| {
+                host_counts.get(&host).copied().unwrap_or(0) >= MAX_PEERS_PER_HOST
+            }) {
+                // One host already holds its share of the directory. Refuse
+                // further unknown peers from it so a 16-request Sybil burst
+                // cannot lock honest peers out for seven days.
                 continue;
             }
 
@@ -438,8 +478,30 @@ impl PeerGossipTable {
                 ],
             )
             .map_err(map_sql)?;
-            if is_new {
-                current += 1;
+
+            match &existing {
+                None => {
+                    current += 1;
+                    if let Some(host) = endpoint_host(&ann.endpoint_url) {
+                        *host_counts.entry(host).or_insert(0) += 1;
+                    }
+                }
+                Some((_, stored_raw)) => {
+                    let old_host = serde_json::from_str::<SignedPeerAnnouncement>(stored_raw)
+                        .ok()
+                        .and_then(|stored| endpoint_host(&stored.endpoint_url));
+                    let new_host = endpoint_host(&ann.endpoint_url);
+                    if old_host != new_host {
+                        if let Some(old) = old_host {
+                            if let Some(count) = host_counts.get_mut(&old) {
+                                *count = count.saturating_sub(1);
+                            }
+                        }
+                        if let Some(new) = new_host {
+                            *host_counts.entry(new).or_insert(0) += 1;
+                        }
+                    }
+                }
             }
             accepted += 1;
         }
@@ -457,31 +519,36 @@ impl PeerGossipTable {
         let target = service.map(|s| s.trim().to_ascii_lowercase());
         let guard = self.lock();
         let mut stmt = guard
-            .prepare("SELECT announcement FROM peer_gossip WHERE expires_at >= ?1")
+            .prepare("SELECT announcement, timestamp FROM peer_gossip WHERE expires_at >= ?1")
             .map_err(map_sql)?;
         let rows = stmt
-            .query_map([now], |row| row.get::<_, String>(0))
+            .query_map([now], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
             .map_err(map_sql)?;
 
-        let mut live: Vec<SignedPeerAnnouncement> = Vec::new();
+        let mut live: Vec<(i64, SignedPeerAnnouncement)> = Vec::new();
         for row in rows {
-            let raw = row.map_err(map_sql)?;
+            let (raw, stored_timestamp) = row.map_err(map_sql)?;
             let ann: SignedPeerAnnouncement = serde_json::from_str(&raw).map_err(map_serde)?;
             if let Some(ref wanted) = target {
                 if !ann.services.iter().any(|s| s == wanted) {
                     continue;
                 }
             }
-            live.push(ann);
+            live.push((stored_timestamp, ann));
         }
         drop(stmt);
 
-        live.sort_by(|a, b| {
-            b.timestamp
-                .cmp(&a.timestamp)
+        // Sort by the stored (clamped) timestamp, not the self-reported JSON
+        // timestamp, so a peer claiming a future clock cannot sort ahead of
+        // honest records.
+        live.sort_by(|(a_timestamp, a), (b_timestamp, b)| {
+            b_timestamp
+                .cmp(a_timestamp)
                 .then_with(|| a.peer_id.cmp(&b.peer_id))
         });
-        Ok(live)
+        Ok(live.into_iter().map(|(_, ann)| ann).collect())
     }
 
     /// Fetch a single live peer record, or `None` when unknown or expired.
@@ -717,10 +784,11 @@ mod tests {
         let now = 1_700_000_000;
 
         let mut announcements = Vec::with_capacity(MAX_GOSSIP_TABLE_SIZE + 1);
-        for _ in 0..=MAX_GOSSIP_TABLE_SIZE {
+        for index in 0..=MAX_GOSSIP_TABLE_SIZE {
             let keypair = ed25519_keypair();
+            let url = format!("https://peer-{index}.example.com/");
             announcements.push(
-                sign_peer_announcement(PEER_URL, &["models"], &keypair, 1, 86_400, "", "", now)
+                sign_peer_announcement(&url, &["models"], &keypair, 1, 86_400, "", "", now)
                     .expect("sign"),
             );
         }
@@ -736,17 +804,180 @@ mod tests {
     }
 
     #[test]
+    fn caps_unknown_peers_per_endpoint_host() {
+        let table = PeerGossipTable::open_in_memory().expect("open");
+        let now = 1_700_000_000;
+
+        let mut sybils = Vec::new();
+        for _ in 0..(MAX_PEERS_PER_HOST + 4) {
+            let keypair = ed25519_keypair();
+            sybils.push(
+                sign_peer_announcement(
+                    "https://sybil.example.com/",
+                    &["models"],
+                    &keypair,
+                    1,
+                    86_400,
+                    "",
+                    "",
+                    now,
+                )
+                .expect("sign sybil"),
+            );
+        }
+        assert_eq!(table.merge(&sybils, now).unwrap(), MAX_PEERS_PER_HOST);
+        assert_eq!(table.discover(None, now).unwrap().len(), MAX_PEERS_PER_HOST);
+
+        let keypair = ed25519_keypair();
+        let honest = sign_peer_announcement(
+            "https://honest.example.com/",
+            &["models"],
+            &keypair,
+            1,
+            86_400,
+            "",
+            "",
+            now,
+        )
+        .expect("sign honest");
+        assert_eq!(table.merge(&[honest], now).unwrap(), 1);
+        assert_eq!(
+            table.discover(None, now).unwrap().len(),
+            MAX_PEERS_PER_HOST + 1
+        );
+    }
+
+    #[test]
+    fn per_host_cap_normalizes_case_and_trailing_dot() {
+        let table = PeerGossipTable::open_in_memory().expect("open");
+        let now = 1_700_000_000;
+
+        let mut peers = Vec::new();
+        for _ in 0..MAX_PEERS_PER_HOST {
+            let keypair = ed25519_keypair();
+            peers.push(
+                sign_peer_announcement(
+                    "https://capped.example.com/",
+                    &["models"],
+                    &keypair,
+                    1,
+                    86_400,
+                    "",
+                    "",
+                    now,
+                )
+                .expect("sign"),
+            );
+        }
+        assert_eq!(table.merge(&peers, now).unwrap(), MAX_PEERS_PER_HOST);
+
+        let keypair = ed25519_keypair();
+        let dotted = sign_peer_announcement(
+            "https://CAPPED.example.com./",
+            &["models"],
+            &keypair,
+            1,
+            86_400,
+            "",
+            "",
+            now,
+        )
+        .expect("sign");
+        assert_eq!(table.merge(&[dotted], now).unwrap(), 0);
+    }
+
+    #[test]
+    fn host_cap_still_allows_existing_peer_updates() {
+        let table = PeerGossipTable::open_in_memory().expect("open");
+        let now = 1_700_000_000;
+        let url = "https://capped.example.com/";
+
+        let mut peers = Vec::new();
+        let mut first_keypair = None;
+        for index in 0..MAX_PEERS_PER_HOST {
+            let keypair = ed25519_keypair();
+            let ann = sign_peer_announcement(url, &["models"], &keypair, 1, 86_400, "", "", now)
+                .expect("sign");
+            if index == 0 {
+                first_keypair = Some(keypair);
+            }
+            peers.push(ann);
+        }
+        assert_eq!(table.merge(&peers, now).unwrap(), MAX_PEERS_PER_HOST);
+
+        let keypair = first_keypair.expect("first keypair");
+        let updated = sign_peer_announcement(url, &["models"], &keypair, 2, 86_400, "", "", now)
+            .expect("sign update");
+        assert_eq!(
+            table.merge(&[updated], now).unwrap(),
+            1,
+            "an established peer must still be able to update at the cap"
+        );
+    }
+
+    #[test]
+    fn discover_sorts_by_clamped_timestamp_not_reported_clock() {
+        let table = PeerGossipTable::open_in_memory().expect("open");
+        let now = 1_700_000_000;
+
+        let sybil_keypair = ed25519_keypair();
+        let sybil = sign_peer_announcement(
+            "https://sybil.example.com/",
+            &["models"],
+            &sybil_keypair,
+            1,
+            86_400,
+            "",
+            "",
+            now + MAX_CLOCK_SKEW_SECONDS,
+        )
+        .expect("sign sybil");
+
+        // Tie-break is by peer_id once the future timestamp is clamped to
+        // `now`; pick an honest identity that sorts ahead so a raw-timestamp
+        // sort (the old behavior) provably returns the sybil first.
+        let mut honest = None;
+        for _ in 0..64 {
+            let keypair = ed25519_keypair();
+            let ann = sign_peer_announcement(
+                "https://honest.example.com/",
+                &["models"],
+                &keypair,
+                1,
+                86_400,
+                "",
+                "",
+                now,
+            )
+            .expect("sign honest");
+            if ann.peer_id < sybil.peer_id {
+                honest = Some(ann);
+                break;
+            }
+        }
+        let honest = honest.expect("found an honest peer_id that sorts first");
+
+        assert_eq!(table.merge(&[honest.clone(), sybil], now).unwrap(), 2);
+        let live = table.discover(None, now).unwrap();
+        assert_eq!(live.len(), 2);
+        assert_eq!(
+            live[0].peer_id, honest.peer_id,
+            "a future-dated peer must not sort ahead of an honest peer"
+        );
+    }
+
+    #[test]
     fn refuses_future_timestamp_sybil_when_table_is_full() {
         let table = PeerGossipTable::open_in_memory().expect("open");
         let now = 1_700_000_000;
 
         let mut honest_ids = Vec::with_capacity(MAX_GOSSIP_TABLE_SIZE);
         let mut honest = Vec::with_capacity(MAX_GOSSIP_TABLE_SIZE);
-        for _ in 0..MAX_GOSSIP_TABLE_SIZE {
+        for index in 0..MAX_GOSSIP_TABLE_SIZE {
             let keypair = ed25519_keypair();
-            let ann =
-                sign_peer_announcement(PEER_URL, &["models"], &keypair, 1, 86_400, "", "", now)
-                    .expect("sign");
+            let url = format!("https://honest-{index}.example.com/");
+            let ann = sign_peer_announcement(&url, &["models"], &keypair, 1, 86_400, "", "", now)
+                .expect("sign");
             honest_ids.push(ann.peer_id.clone());
             honest.push(ann);
         }

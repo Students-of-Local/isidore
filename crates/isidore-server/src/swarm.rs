@@ -31,10 +31,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use futures_util::stream::{self, StreamExt};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use isidore_crypto::hash::supported_hash_algorithms;
 use isidore_crypto::kem::supported_kem_algorithms;
-use isidore_crypto::security::validate_digest_hex;
+use isidore_crypto::security::{validate_digest_hex, validate_model_id};
 use isidore_crypto::sign::supported_signature_algorithms;
 use isidore_net::gossip::{PeerGossipTable, SignedPeerAnnouncement};
 use isidore_net::sentinel::BoundedSentinel;
@@ -65,6 +65,14 @@ const MAX_JSON_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CONCURRENT_REQUESTS: usize = 256;
 /// Per-request deadline, including chunk streaming.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum simultaneous PQ TLS connections admitted by the accept loop.
+const MAX_TLS_CONNECTIONS: usize = 512;
+/// Deadline for a peer to finish the TLS handshake before it is dropped.
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Deadline for a peer to send complete HTTP request headers.
+const TLS_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// Backoff before retrying a transient `accept()` failure.
+const TRANSIENT_ACCEPT_BACKOFF: Duration = Duration::from_millis(25);
 /// Largest accepted signed peer announcement batch.
 const MAX_GOSSIP_BATCH: usize = 64;
 /// Wire protocol version reported in headers and capabilities.
@@ -306,6 +314,12 @@ impl SwarmServer {
 
 /// Accept PQ TLS 1.3 connections and serve the swarm router over HTTP/1.1 or
 /// HTTP/2 (negotiated with ALPN), injecting the peer address as `ConnectInfo`.
+///
+/// The loop is hardened against Slowloris and descriptor exhaustion: at most
+/// [`MAX_TLS_CONNECTIONS`] connections are admitted at once, the TLS handshake
+/// and HTTP/1.1 header read are both deadline-bounded, and transient
+/// `accept()` failures (connection reset, `EMFILE`/`ENFILE`/`ENOBUFS`) back off
+/// briefly instead of terminating the listener.
 async fn serve_tls_listener(
     listener: tokio::net::TcpListener,
     router: Router,
@@ -313,17 +327,38 @@ async fn serve_tls_listener(
     mut shutdown: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<(), SwarmError> {
     let acceptor = TlsAcceptor::from(tls_config);
+    let connection_slots = Arc::new(tokio::sync::Semaphore::new(MAX_TLS_CONNECTIONS));
     loop {
         tokio::select! {
             _ = &mut shutdown => return Ok(()),
             accepted = listener.accept() => {
-                let (stream, remote) = accepted.map_err(|error| {
-                    SwarmError::Http(format!("swarm TLS accept failed: {error}"))
-                })?;
+                let (stream, remote) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(error) if is_transient_accept_error(&error) => {
+                        tokio::time::sleep(TRANSIENT_ACCEPT_BACKOFF).await;
+                        continue;
+                    }
+                    Err(error) => {
+                        return Err(SwarmError::Http(format!(
+                            "swarm TLS accept failed: {error}"
+                        )));
+                    }
+                };
+                let permit = match Arc::clone(&connection_slots).acquire_owned().await {
+                    Ok(permit) => permit,
+                    Err(error) => {
+                        return Err(SwarmError::Http(format!(
+                            "swarm TLS connection gate closed: {error}"
+                        )));
+                    }
+                };
                 let acceptor = acceptor.clone();
                 let router = router.clone();
                 tokio::spawn(async move {
-                    let Ok(tls_stream) = acceptor.accept(stream).await else {
+                    let _permit = permit;
+                    let Ok(Ok(tls_stream)) =
+                        tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await
+                    else {
                         return;
                     };
                     let service = tower::service_fn(
@@ -336,7 +371,14 @@ async fn serve_tls_listener(
                             }
                         },
                     );
-                    let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                    let mut builder =
+                        hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+                    builder
+                        .http1()
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(TLS_HEADER_READ_TIMEOUT);
+                    builder.http2().timer(TokioTimer::new());
+                    let _ = builder
                         .serve_connection_with_upgrades(
                             TokioIo::new(tls_stream),
                             hyper_util::service::TowerToHyperService::new(service),
@@ -346,6 +388,37 @@ async fn serve_tls_listener(
             }
         }
     }
+}
+
+/// Whether an `accept()` failure is transient and the loop should retry.
+///
+/// Resource exhaustion (`EMFILE`/`ENFILE`/`ENOBUFS`) and connection teardown
+/// races are expected under load; retrying after a short backoff keeps the
+/// listener alive instead of taking the node offline.
+fn is_transient_accept_error(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    if matches!(
+        error.kind(),
+        ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::Interrupted
+            | ErrorKind::WouldBlock
+    ) {
+        return true;
+    }
+    // ENFILE (23) and EMFILE (24) share values on Linux, Android, macOS and BSD.
+    if matches!(error.raw_os_error(), Some(23 | 24)) {
+        return true;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if error.raw_os_error() == Some(105) {
+        return true;
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    if error.raw_os_error() == Some(55) {
+        return true;
+    }
+    false
 }
 
 /// Handle to a spawned [`SwarmServer`].
@@ -438,12 +511,18 @@ impl SwarmClient {
     }
 
     /// Fetch the first structurally valid, signer-verified manifest served by
-    /// any peer, persist it locally, and return it.
+    /// any peer.
+    ///
+    /// The reference is validated before it is interpolated into the request
+    /// path, so a hostile `..` reference can never traverse a peer's routes.
+    /// The manifest is deliberately not persisted here: [`Self::pull_model`]
+    /// saves it only after every policy, weight-format, chunk, and assembly
+    /// check succeeds, so a rejected or poisoned peer manifest cannot poison
+    /// the local `manifests.sqlite3` index.
     pub async fn fetch_manifest(
         &self,
         model_ref: &str,
         peers: &[String],
-        store: &ModelStore,
         revocations: Option<&RevocationList>,
     ) -> Result<ModelManifest, SwarmError> {
         if peers.is_empty() {
@@ -457,8 +536,15 @@ impl SwarmClient {
                 "Manifest reference must not be empty.".to_string(),
             ));
         }
-        let path = format!("/v1/manifests/{reference}");
         let pinned_digest = validate_digest_hex(reference).is_ok();
+        if !pinned_digest {
+            validate_model_id(reference).map_err(|error| {
+                SwarmError::Security(format!(
+                    "Manifest reference '{reference}' rejected: {error}"
+                ))
+            })?;
+        }
+        let path = format!("/v1/manifests/{reference}");
         let mut last_error = "no peers responded".to_string();
         for peer in peers {
             let response = match self.request(peer, &path, &[]).await {
@@ -506,9 +592,6 @@ impl SwarmClient {
                 );
                 continue;
             }
-            store
-                .save_manifest(&manifest)
-                .map_err(|error| SwarmError::Store(error.to_string()))?;
             return Ok(manifest);
         }
         Err(SwarmError::Http(format!(
@@ -536,15 +619,13 @@ impl SwarmClient {
             ));
         }
 
-        let manifest = self
-            .fetch_manifest(model_ref, peers, store, revocations)
-            .await?;
+        let manifest = self.fetch_manifest(model_ref, peers, revocations).await?;
 
         let decision = evaluate_metadata(
             &manifest.metadata,
             policy,
             TransferAction::Download,
-            &manifest.unsafe_files(),
+            &manifest_unsafe_files(&manifest, policy),
         );
         if !decision.allowed {
             return Err(SwarmError::ComplianceDenied(format!(
@@ -559,16 +640,6 @@ impl SwarmClient {
                 "Model '{}' is classified as '{:?}' under policy '{}' and requires a valid ComplianceAttestationToken.",
                 manifest.metadata.model_id, decision.tier, policy.policy_id
             )));
-        }
-        if policy.block_unsafe_weight_formats {
-            for file in &manifest.files {
-                if blocked_weight_extension(policy, &file.path) {
-                    return Err(SwarmError::ComplianceDenied(format!(
-                        "Local policy '{}' blocks unsafe weight file '{}'; extension policy is enforced even when the peer marks it format_safe.",
-                        policy.policy_id, file.path
-                    )));
-                }
-            }
         }
 
         let mut request_headers: Vec<(String, String)> = Vec::new();
@@ -644,6 +715,9 @@ impl SwarmClient {
 
         let output = store
             .assemble_model(&manifest, output_dir, revocations)
+            .map_err(|error| SwarmError::Store(error.to_string()))?;
+        store
+            .save_manifest(&manifest)
             .map_err(|error| SwarmError::Store(error.to_string()))?;
 
         Ok(PullReport {
@@ -1048,7 +1122,7 @@ async fn models(State(state): State<Arc<SwarmState>>) -> Response {
                 &manifest.metadata,
                 &state.policy,
                 TransferAction::Download,
-                &manifest.unsafe_files(),
+                &manifest_unsafe_files(manifest, &state.policy),
             );
             json!({
                 "model_id": manifest.metadata.model_id,
@@ -1158,7 +1232,7 @@ async fn serve_chunk(
         &manifest.metadata,
         &state.policy,
         TransferAction::Download,
-        &manifest.unsafe_files(),
+        &manifest_unsafe_files(&manifest, &state.policy),
     );
     if !decision.allowed {
         state.compliance_denials.fetch_add(1, Ordering::Relaxed);
@@ -1516,6 +1590,26 @@ fn blocked_weight_extension(policy: &PolicyRulepack, path: &str) -> bool {
             .any(|allowed| allowed.eq_ignore_ascii_case(&extension))
 }
 
+/// Union of manifest-declared unsafe files and policy-blocked weight formats.
+///
+/// `format_safe` is peer-controlled, so whenever the active policy blocks
+/// unsafe weight formats a file whose extension is blocked (or absent from the
+/// allowlist) is treated as unsafe even if the manifest claims it is safe.
+pub(crate) fn manifest_unsafe_files(
+    manifest: &ModelManifest,
+    policy: &PolicyRulepack,
+) -> Vec<String> {
+    let mut unsafe_paths = manifest.unsafe_files();
+    if policy.block_unsafe_weight_formats {
+        for file in &manifest.files {
+            if blocked_weight_extension(policy, &file.path) && !unsafe_paths.contains(&file.path) {
+                unsafe_paths.push(file.path.clone());
+            }
+        }
+    }
+    unsafe_paths
+}
+
 fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1538,6 +1632,7 @@ mod tests {
     use isidore_policy::attestation::issue_attestation_token;
     use isidore_policy::rulepack::{load_builtin_policy, AssuranceLevel, ModelMetadata};
     use isidore_store::blobs::PackOptions;
+    use isidore_store::manifest::FileEntry;
     use serde_json::json;
     use std::net::{Ipv4Addr, SocketAddr};
     use tempfile::TempDir;
@@ -1565,7 +1660,7 @@ mod tests {
             license: "Apache-2.0".to_string(),
             origin_country: "US".to_string(),
             parameters_billions: Some(parameters_billions),
-            training_flops_exponent: Some(22.0),
+            training_flops_exponent: Some(21.5),
             categories: Vec::new(),
             description: "swarm unit test model".to_string(),
             publisher_fingerprint: String::new(),
@@ -1638,7 +1733,7 @@ mod tests {
         std::fs::write(&source_path, &source_bytes).expect("write source model");
 
         let signer = KeyPair::generate(HYBRID_PQ_SIG_ALG).expect("hybrid keypair");
-        let model_metadata = metadata("community/local-7b", 7.0);
+        let model_metadata = metadata("community/local-7b", 8.0);
         let honest =
             Arc::new(ModelStore::open(workspace.path().join("honest")).expect("honest store"));
         let manifest = honest
@@ -2109,7 +2204,7 @@ mod tests {
         let honest_manifest = honest_store
             .pack_model(
                 &honest_path,
-                metadata("community/honest-7b", 7.0),
+                metadata("community/honest-7b", 8.0),
                 Some(&policy),
                 Some(&signer),
                 &pack_options(),
@@ -2123,7 +2218,7 @@ mod tests {
         let trojan_manifest = trojan_store
             .pack_model(
                 &trojan_path,
-                metadata("evil/trojan-7b", 7.0),
+                metadata("evil/trojan-7b", 8.0),
                 Some(&policy),
                 Some(&signer),
                 &pack_options(),
@@ -2154,7 +2249,6 @@ mod tests {
             .fetch_manifest(
                 &honest_manifest.merkle_root,
                 std::slice::from_ref(&trojan_url),
-                &client_store,
                 None,
             )
             .await;
@@ -2168,7 +2262,6 @@ mod tests {
             .fetch_manifest(
                 "community/honest-7b",
                 std::slice::from_ref(&trojan_url),
-                &client_store,
                 None,
             )
             .await;
@@ -2217,5 +2310,160 @@ mod tests {
             .any(|group| group.as_str().is_some_and(|name| name.contains("MLKEM"))));
 
         handle.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn manifest_reference_traversal_is_rejected_before_any_request() {
+        let workspace = TempDir::new().expect("workspace");
+        let store = ModelStore::open(workspace.path()).expect("store");
+        let client = SwarmClient::new(None, true).expect("client");
+        let peers = vec!["http://127.0.0.1:9".to_string()];
+        for reference in ["..", "../secrets", "a/../../b", "model?x=1", "%2e%2e%2f"] {
+            let error = client
+                .fetch_manifest(reference, &peers, None)
+                .await
+                .expect_err("hostile manifest reference must be rejected");
+            assert!(
+                matches!(error, SwarmError::Security(_)),
+                "reference '{reference}' did not fail closed: {error}"
+            );
+        }
+        assert!(store.list_manifests().expect("manifests").is_empty());
+    }
+
+    #[test]
+    fn manifest_unsafe_files_flags_blocked_extensions_even_when_format_safe() {
+        let policy = load_builtin_policy("trace-act-hr11301").expect("policy");
+        let manifest = ModelManifest {
+            schema_version: "1.0".to_string(),
+            metadata: metadata("community/weights-7b", 8.0),
+            chunk_size: 1024,
+            merkle_root: "a".repeat(64),
+            files: vec![FileEntry {
+                path: "weights.pkl".to_string(),
+                size: 4,
+                sha256: "b".repeat(64),
+                chunks: vec![ChunkRef {
+                    index: 0,
+                    sha256: "c".repeat(64),
+                    size: 4,
+                }],
+                format_safe: true,
+            }],
+            created_at: 1_700_000_000,
+            publisher_public_key: String::new(),
+            signature: String::new(),
+            hash_alg: "blake3".to_string(),
+            sig_alg: "ed25519".to_string(),
+        };
+        assert!(
+            manifest.unsafe_files().is_empty(),
+            "the peer marked the file format_safe"
+        );
+        let flagged = manifest_unsafe_files(&manifest, &policy);
+        assert_eq!(flagged, vec!["weights.pkl".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn rejected_pull_never_persists_peer_manifest() {
+        let policy = load_builtin_policy("trace-act-hr11301").expect("policy");
+        let workspace = TempDir::new().expect("workspace");
+        let source = workspace.path().join("unsafe");
+        std::fs::create_dir_all(&source).expect("create unsafe source");
+        std::fs::write(source.join("weights.pkl"), b"not-a-real-pickle").expect("write weights");
+
+        let packer = ModelStore::open(workspace.path().join("packer")).expect("packer store");
+        let manifest = packer
+            .pack_model(
+                &source,
+                metadata("community/unsafe-7b", 8.0),
+                None,
+                Some(&KeyPair::generate(HYBRID_PQ_SIG_ALG).expect("publisher key")),
+                &PackOptions {
+                    chunk_size: 2048,
+                    hash_alg: FAST_HASH_ALG.to_string(),
+                    allow_unsafe_formats: true,
+                },
+            )
+            .expect("pack unsafe model");
+        assert!(!manifest.unsafe_files().is_empty());
+
+        let (peer_url, peer_handle) = spawn_manifest_peer(&manifest).await;
+        let client_store = ModelStore::open(workspace.path().join("client")).expect("client store");
+        let client = SwarmClient::new(None, true).expect("client");
+        let result = client
+            .pull_model(
+                &manifest.merkle_root,
+                &[peer_url],
+                &client_store,
+                &policy,
+                None,
+                None,
+                None,
+                2,
+            )
+            .await;
+        assert!(
+            matches!(result, Err(SwarmError::ComplianceDenied(_))),
+            "unsafe pull must be denied: {result:?}"
+        );
+        assert!(
+            client_store.get_manifest(&manifest.merkle_root).is_err(),
+            "a rejected peer manifest must never be saved"
+        );
+        assert!(
+            client_store.list_manifests().expect("manifests").is_empty(),
+            "manifests.sqlite3 must stay empty after a rejected pull"
+        );
+        peer_handle.abort();
+    }
+
+    #[test]
+    fn transient_accept_errors_are_retried_not_fatal() {
+        for kind in [
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::ConnectionAborted,
+            std::io::ErrorKind::Interrupted,
+            std::io::ErrorKind::WouldBlock,
+        ] {
+            assert!(
+                is_transient_accept_error(&std::io::Error::from(kind)),
+                "{kind:?} must be treated as transient"
+            );
+        }
+        assert!(is_transient_accept_error(
+            &std::io::Error::from_raw_os_error(24)
+        ));
+        assert!(is_transient_accept_error(
+            &std::io::Error::from_raw_os_error(23)
+        ));
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        assert!(is_transient_accept_error(
+            &std::io::Error::from_raw_os_error(105)
+        ));
+        assert!(!is_transient_accept_error(&std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        )));
+    }
+
+    async fn spawn_manifest_peer(
+        manifest: &ModelManifest,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let body = serde_json::to_value(manifest).expect("manifest JSON");
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind manifest peer");
+        let addr = listener.local_addr().expect("manifest peer addr");
+        let app = Router::new().route(
+            "/v1/manifests/{*model_ref}",
+            get(move || {
+                let body = body.clone();
+                async move { Json(body) }
+            }),
+        );
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (loopback_url(addr), handle)
     }
 }

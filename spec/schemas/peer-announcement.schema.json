@@ -1,0 +1,127 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:isidore:schema:peer-announcement:v1",
+  "title": "Isidore Signed Peer Announcement",
+  "description": "Wire form of SignedPeerAnnouncement from crates/isidore-net/src/gossip.rs. Each peer self-certifies its endpoint, service roles, monotonic sequence number, TTL and optional X-Wing KEM key, then signs the canonical payload.",
+  "$comment": "Semantic rules that JSON Schema cannot express: endpoint_url MUST pass the SSRF validator (http or https only, no credentials, no query, no fragment, no cloud metadata host, no forbidden IP literal) and MUST NOT exceed 512 bytes. peer_id MUST equal the first 16 lowercase hex characters of SHA-256 over the decoded public_key_b64. timestamp MUST NOT be more than 300 seconds in the future, and timestamp plus ttl_seconds MUST be at or after the verification time. kem_public_key_b64 and kem_alg MUST be both empty or both present. The signature covers the canonical payload containing peer_id, endpoint_url, services, seq, timestamp, ttl_seconds, public_key_b64, sig_alg, and, only when kem_public_key_b64 is non-empty, kem_public_key_b64 and kem_alg.",
+  "type": "object",
+  "required": [
+    "peer_id",
+    "endpoint_url",
+    "services",
+    "seq",
+    "timestamp",
+    "ttl_seconds",
+    "public_key_b64",
+    "signature"
+  ],
+  "properties": {
+    "peer_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{16}$",
+      "description": "First 16 hex characters of SHA-256 over the decoded public key."
+    },
+    "endpoint_url": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^https?://[^\\s?#@]+$",
+      "description": "Absolute http or https URL with no embedded credentials, query or fragment. .onion v3 hosts are reachable only through a SOCKS5h proxy."
+    },
+    "services": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 3,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": ["models", "inference", "gossip"]
+      },
+      "description": "Advertised service roles, sorted and deduplicated by the signer."
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9223372036854775807,
+      "description": "Monotonic sequence number. Records with a sequence at or below the stored sequence for the same peer and public key are rejected."
+    },
+    "timestamp": {
+      "type": "integer",
+      "minimum": -9223372036854775808,
+      "maximum": 9223372036854775807,
+      "description": "Unix announcement time in seconds."
+    },
+    "ttl_seconds": {
+      "type": "integer",
+      "minimum": 30,
+      "maximum": 604800,
+      "description": "Validity window: at least 30 seconds and at most seven days."
+    },
+    "public_key_b64": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9+/]+={0,2}$",
+      "description": "Standard base64 identity public key."
+    },
+    "sig_alg": {
+      "type": "string",
+      "enum": ["ed25519", "ml-dsa-65", "ed25519+ml-dsa-65"],
+      "default": "ed25519"
+    },
+    "kem_public_key_b64": {
+      "type": "string",
+      "pattern": "^$|^[A-Za-z0-9+/]{1622}==$",
+      "default": "",
+      "description": "Optional standard base64 1216-byte X-Wing encapsulation key. Empty when the peer does not advertise a KEM."
+    },
+    "kem_alg": {
+      "type": "string",
+      "pattern": "^$|^xwing-x25519-ml-kem-768$",
+      "default": "",
+      "description": "KEM algorithm. Present exactly when kem_public_key_b64 is present."
+    },
+    "signature": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9+/]+={0,2}$",
+      "description": "Standard base64 identity signature over the canonical signable payload."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "kem_public_key_b64": {
+            "pattern": "^[A-Za-z0-9+/]{1622}==$"
+          }
+        },
+        "required": ["kem_public_key_b64"]
+      },
+      "then": {
+        "required": ["kem_alg"],
+        "properties": {
+          "kem_alg": {
+            "const": "xwing-x25519-ml-kem-768"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kem_alg": {
+            "const": "xwing-x25519-ml-kem-768"
+          }
+        },
+        "required": ["kem_alg"]
+      },
+      "then": {
+        "required": ["kem_public_key_b64"],
+        "properties": {
+          "kem_public_key_b64": {
+            "pattern": "^[A-Za-z0-9+/]{1622}==$"
+          }
+        }
+      }
+    }
+  ]
+}

@@ -242,9 +242,11 @@ impl PricingSchedule {
 /// Provider-signed HTTP 402 quote bound to one model, one token budget, one EVM
 /// recipient, and one on-chain invoice hash.
 ///
-/// The signature covers [`Self::signable_payload`] only; `invoice_hash` and
-/// `min_block_number` are derived checkout-time fields that let an EVM verifier
-/// bind the settlement to this exact invoice and reject historical replays.
+/// The signature covers [`Self::signable_payload`], including
+/// `min_block_number` whenever it is non-zero, so the historical-replay floor
+/// is cryptographically bound to the quote and cannot be stripped or zeroed in
+/// transit. `invoice_hash` remains a derived checkout-time field bound through
+/// [`Self::invoice_id`] and the on-chain payment event.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InferenceInvoice {
     /// Opaque `inv_...` identifier.
@@ -319,15 +321,24 @@ impl InferenceInvoice {
         if self.sig_alg != DEFAULT_SIG_ALG {
             payload.insert("sig_alg".to_owned(), Value::String(self.sig_alg.clone()));
         }
+        // Bind the historical-replay floor into the signature whenever it is
+        // set. A value of 0 is omitted so full backward compatibility with v1
+        // conformance vectors (and invoices that allow any block) is kept.
+        if self.min_block_number > 0 {
+            payload.insert(
+                "min_block_number".to_owned(),
+                Value::from(self.min_block_number),
+            );
+        }
         Ok(Value::Object(payload))
     }
 
-    /// Wire form: the signable payload plus `signature`, `invoice_hash`,
-    /// `eip681_uri`, and `min_block_number` when a checkout pinned one.
+    /// Wire form: the signable payload plus `signature`, `invoice_hash` and
+    /// `eip681_uri`.
     ///
-    /// The checkout-time fields are not part of the signature, so adding them
-    /// here never invalidates an already-signed invoice; it keeps them alive
-    /// across a serialization round trip.
+    /// `invoice_hash` and `eip681_uri` are derived checkout-time fields, so
+    /// adding them here never invalidates an already-signed invoice; it keeps
+    /// them alive across a serialization round trip.
     pub fn to_value(&self) -> Result<Value, PaymentError> {
         let Value::Object(mut payload) = self.signable_payload()? else {
             return Err(PaymentError::Invalid(
@@ -413,7 +424,8 @@ impl InferenceInvoice {
     }
 }
 
-/// Issue a signed invoice for `max_tokens`, priced by `pricing`.
+/// Issue a signed invoice for `max_tokens`, priced by `pricing`, with
+/// `min_block_number = 0`.
 ///
 /// `now` overrides the wall clock for deterministic tests; `None` uses the
 /// current Unix time.
@@ -423,6 +435,29 @@ pub fn issue_invoice(
     max_tokens: u64,
     pricing: &PricingSchedule,
     provider_key: &KeyPair,
+    now: Option<i64>,
+) -> Result<InferenceInvoice, PaymentError> {
+    issue_invoice_with_min_block(
+        model_id,
+        merkle_root,
+        max_tokens,
+        pricing,
+        provider_key,
+        0,
+        now,
+    )
+}
+
+/// Issue a signed invoice with `min_block_number` bound into the cryptographic
+/// signature before signing.
+#[allow(clippy::too_many_arguments)]
+pub fn issue_invoice_with_min_block(
+    model_id: &str,
+    merkle_root: &str,
+    max_tokens: u64,
+    pricing: &PricingSchedule,
+    provider_key: &KeyPair,
+    min_block_number: u64,
     now: Option<i64>,
 ) -> Result<InferenceInvoice, PaymentError> {
     pricing.validate()?;
@@ -455,7 +490,7 @@ pub fn issue_invoice(
         provider_public_key: provider_key.public_key_b64.clone(),
         signature: String::new(),
         sig_alg: provider_key.sig_alg.clone(),
-        min_block_number: 0,
+        min_block_number,
     };
     let payload = invoice.signable_payload()?;
     invoice.signature = sign_payload(&payload, provider_key.private_key_b64(), &invoice.sig_alg)
@@ -1088,6 +1123,20 @@ mod tests {
         }
     }
 
+    /// Sign `invoice` after pinning `min_block_number`, mirroring a provider
+    /// that knows its settlement floor when it issues the quote.
+    fn signed_with_min_block(
+        mut invoice: InferenceInvoice,
+        key: &KeyPair,
+        min_block_number: u64,
+    ) -> InferenceInvoice {
+        invoice.min_block_number = min_block_number;
+        let payload = invoice.signable_payload().expect("signable payload");
+        invoice.signature = sign_payload(&payload, key.private_key_b64(), &invoice.sig_alg)
+            .expect("re-sign with min_block_number");
+        invoice
+    }
+
     #[test]
     fn pinned_topics_match_their_keccak_preimages() {
         let transfer = format!(
@@ -1276,7 +1325,7 @@ mod tests {
     #[test]
     fn invoice_wire_preserves_checkout_fields() {
         let (invoice, key) = sample_invoice(1_700_000_000);
-        let invoice = invoice.with_min_block_number(1_234_567);
+        let invoice = signed_with_min_block(invoice, &key, 1_234_567);
         let wire = invoice.to_value().expect("wire form");
         assert_eq!(
             wire.get("invoice_hash").and_then(Value::as_str),
@@ -1291,6 +1340,59 @@ mod tests {
         assert_eq!(restored.min_block_number, 1_234_567);
         verify_invoice_signature(&restored, &key.public_key_b64, Some(1_700_000_001))
             .expect("round-tripped signature");
+    }
+
+    #[test]
+    fn signed_min_block_number_is_bound_into_the_signature() {
+        let now = 1_700_000_000;
+        let (invoice, key) = sample_invoice(now);
+        let invoice = signed_with_min_block(invoice, &key, 1_234_567);
+
+        let payload = invoice.signable_payload().expect("payload");
+        assert_eq!(
+            payload.get("min_block_number").and_then(Value::as_u64),
+            Some(1_234_567)
+        );
+        verify_invoice_signature(&invoice, &key.public_key_b64, Some(now))
+            .expect("valid signed min_block_number");
+
+        // Stripping or zeroing the signed floor must break verification.
+        let mut stripped = invoice.clone();
+        stripped.min_block_number = 0;
+        assert_verification_error(
+            verify_invoice_signature(&stripped, &key.public_key_b64, Some(now)),
+            "signature verification failed",
+        );
+
+        let mut zeroed = invoice.clone();
+        zeroed.min_block_number = 0;
+        let wire = zeroed.to_value().expect("wire form");
+        assert!(wire.get("min_block_number").is_none());
+        assert_verification_error(
+            verify_invoice_signature(&zeroed, &key.public_key_b64, Some(now)),
+            "signature verification failed",
+        );
+
+        // A post-signing floor cannot be added to an invoice signed without one.
+        let (unpinned, key) = sample_invoice(now);
+        let mut upgraded = unpinned.clone();
+        upgraded.min_block_number = 1_234_567;
+        assert_verification_error(
+            verify_invoice_signature(&upgraded, &key.public_key_b64, Some(now)),
+            "signature verification failed",
+        );
+        verify_invoice_signature(&unpinned, &key.public_key_b64, Some(now))
+            .expect("v1 invoice without min_block_number still verifies");
+    }
+
+    #[test]
+    fn zero_min_block_number_stays_out_of_the_signed_payload() {
+        let (invoice, _key) = sample_invoice(1_700_000_000);
+        assert_eq!(invoice.min_block_number, 0);
+        let payload = invoice.signable_payload().expect("payload");
+        assert!(payload.get("min_block_number").is_none());
+        let wire = invoice.to_value().expect("wire form");
+        assert!(wire.get("min_block_number").is_none());
     }
 
     #[test]

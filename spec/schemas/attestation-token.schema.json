@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:isidore:schema:attestation-token:v1",
+  "title": "Isidore Zero-PII Compliance Attestation Token",
+  "description": "Wire form of ComplianceAttestationToken from crates/isidore-policy/src/attestation.rs. A token proves that an off-network Identity Attestation Provider cleared a blinded subject for one or more transfer scopes without revealing identity data.",
+  "$comment": "The token MUST NOT contain any forbidden PII key at any depth, including inside nested objects and arrays. The forbidden key set is: name, full_name, first_name, last_name, email, phone, ssn, passport, address, dob, date_of_birth, ip, ip_address, government_id, compared case-insensitively. A reader MUST perform the recursive rejection pass before deserialization. Unknown non-PII properties are ignored.",
+  "type": "object",
+  "required": [
+    "token_id",
+    "issuer_id",
+    "key_id",
+    "assurance_level",
+    "jurisdiction_cleared",
+    "subject_commitment",
+    "scopes",
+    "issued_at",
+    "expires_at"
+  ],
+  "properties": {
+    "token_id": {
+      "type": "string",
+      "pattern": "^cat_[0-9a-f]{32}$",
+      "description": "Issuer-generated opaque identifier. The reference issuer derives it as 'cat_' plus the first 32 hex characters of SHA-256 over issuer_id, key_id, subject_commitment, issued_at and expires_at separated by NUL bytes."
+    },
+    "issuer_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Trusted Identity Attestation Provider identifier."
+    },
+    "key_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Issuer key identifier registered together with issuer_id."
+    },
+    "assurance_level": {
+      "type": "string",
+      "enum": ["none", "kyc_l1", "kyc_l2", "institutional"]
+    },
+    "jurisdiction_cleared": {
+      "type": "boolean",
+      "description": "MUST be true for a token to authorize a covered transfer."
+    },
+    "subject_commitment": {
+      "type": "string",
+      "anyOf": [
+        {
+          "pattern": "^[0-9a-fA-F]{64}$"
+        },
+        {
+          "pattern": "^[0-9a-fA-F]{128}$"
+        }
+      ],
+      "description": "Salted, unlinkable blinded commitment. Parsers trim and lowercase this value before signature verification."
+    },
+    "scopes": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "enum": ["upload", "download"]
+      },
+      "description": "Transfer actions the token grants. The required action MUST be present."
+    },
+    "issued_at": {
+      "type": "integer",
+      "minimum": -9223372036854775808,
+      "maximum": 9223372036854775807,
+      "description": "Unix issue time in seconds. Rejected when more than 120 seconds in the future."
+    },
+    "expires_at": {
+      "type": "integer",
+      "minimum": -9223372036854775808,
+      "maximum": 9223372036854775807,
+      "description": "Unix expiry time in seconds. MUST be greater than the verification time and MUST NOT exceed issued_at plus the policy maximum TTL."
+    },
+    "signature": {
+      "type": "string",
+      "default": "",
+      "description": "Standard base64 issuer signature over the signable payload. Required for a token to verify."
+    },
+    "sig_alg": {
+      "type": "string",
+      "enum": ["ed25519", "ml-dsa-65", "ed25519+ml-dsa-65"],
+      "default": "ed25519",
+      "description": "Issuer signature algorithm. Omitted from the signable payload when equal to ed25519."
+    }
+  }
+}

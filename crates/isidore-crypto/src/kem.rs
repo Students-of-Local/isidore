@@ -23,13 +23,16 @@ use crate::sign::{public_key_fingerprint, sign_payload, verify_payload, KeyPair}
 use crate::CryptoError;
 
 pub const XWING_KEM_ALG: &str = "xwing-x25519-ml-kem-768";
+/// Domain-separation label from `draft-connolly-cfrg-xwing-kem` (`"\.//^\"`).
 pub const XWING_LABEL: &[u8; 6] = b"\\.//^\\";
 
 const X25519_LEN: usize = 32;
 const MLKEM768_EK_LEN: usize = fips203::ml_kem_768::EK_LEN;
 const MLKEM768_DK_LEN: usize = fips203::ml_kem_768::DK_LEN;
 const MLKEM768_CT_LEN: usize = fips203::ml_kem_768::CT_LEN;
-const XWING_PUBLIC_KEY_LEN: usize = X25519_LEN + MLKEM768_EK_LEN;
+/// IETF X-Wing public key layout: `ek_M (ML-KEM-768) || ek_X (X25519)`.
+const XWING_PUBLIC_KEY_LEN: usize = MLKEM768_EK_LEN + X25519_LEN;
+/// Internal private-key blob layout: `sk_X (X25519 scalar) || dk_M (ML-KEM-768)`.
 const XWING_PRIVATE_KEY_LEN: usize = X25519_LEN + MLKEM768_DK_LEN;
 const NONCE_LEN: usize = 12;
 const AES_GCM_TAG_LEN: usize = 16;
@@ -37,6 +40,52 @@ const E2EE_INFO_PREFIX: &[u8] = b"isidore:e2ee:v3:";
 const MAX_ADVERTISEMENT_CLOCK_SKEW_SECONDS: i64 = 120;
 /// Maximum validity window, in seconds, for a signed KEM advertisement.
 pub const MAX_KEM_ADVERTISEMENT_TTL_SECONDS: i64 = 86_400;
+
+/// X25519 encodings of the low-order Curve25519 points, matching libsodium's
+/// `has_small_order` blocklist: `0`, `1`, the two order-8 points, and the
+/// non-canonical aliases `p - 1`, `p`, `p + 1`.
+///
+/// As in RFC 7748 and libsodium, the most significant bit of the last byte is
+/// ignored when comparing, so `2^255 + u` aliases are also caught. An all-zero
+/// Diffie-Hellman output is rejected separately in [`x25519_shared`], so a peer
+/// point that slips past this table still cannot pin the shared secret to zero.
+const X25519_LOW_ORDER_POINTS: [[u8; X25519_LEN]; 7] = [
+    [
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00,
+    ],
+    [
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00,
+    ],
+    [
+        0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f, 0xc4,
+        0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16, 0x5f, 0x49,
+        0xb8, 0x00,
+    ],
+    [
+        0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83, 0xef,
+        0x5b, 0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd, 0xd0, 0x9f,
+        0x11, 0x57,
+    ],
+    [
+        0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+    ],
+    [
+        0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+    ],
+    [
+        0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+    ],
+];
 
 pub fn supported_kem_algorithms() -> &'static [&'static str] {
     &[XWING_KEM_ALG]
@@ -61,6 +110,14 @@ fn is_all_zero(bytes: &[u8]) -> bool {
     bytes.ct_eq(&vec![0u8; bytes.len()]).into()
 }
 
+fn is_low_order_x25519(public: &[u8; X25519_LEN]) -> bool {
+    let masked_last = public[X25519_LEN - 1] & 0x7f;
+    X25519_LOW_ORDER_POINTS.iter().any(|known| {
+        known[..X25519_LEN - 1] == public[..X25519_LEN - 1] && known[X25519_LEN - 1] == masked_last
+    })
+}
+
+/// Split an IETF X-Wing public key (`ek_M || ek_X`) and fail closed.
 fn parse_xwing_public_key(
     public_key_b64: &str,
 ) -> Result<([u8; X25519_LEN], [u8; MLKEM768_EK_LEN]), CryptoError> {
@@ -71,15 +128,15 @@ fn parse_xwing_public_key(
             raw.len()
         )));
     }
+    let mut mlkem_ek = [0u8; MLKEM768_EK_LEN];
+    mlkem_ek.copy_from_slice(&raw[..MLKEM768_EK_LEN]);
     let mut x25519_pub = [0u8; X25519_LEN];
-    x25519_pub.copy_from_slice(&raw[..X25519_LEN]);
-    if is_all_zero(&x25519_pub) {
+    x25519_pub.copy_from_slice(&raw[MLKEM768_EK_LEN..]);
+    if is_all_zero(&x25519_pub) || is_low_order_x25519(&x25519_pub) {
         return Err(CryptoError::InvalidMaterial(
-            "X-Wing public key contains a zero X25519 component".into(),
+            "X-Wing public key contains a low-order X25519 component".into(),
         ));
     }
-    let mut mlkem_ek = [0u8; MLKEM768_EK_LEN];
-    mlkem_ek.copy_from_slice(&raw[X25519_LEN..]);
     EncapsKey::try_from_bytes(mlkem_ek).map_err(|e| {
         CryptoError::InvalidMaterial(format!("invalid ML-KEM-768 encapsulation key: {e}"))
     })?;
@@ -107,6 +164,10 @@ fn x25519_shared(
     Ok(out)
 }
 
+/// Combine the X-Wing shared secrets exactly as `draft-connolly-cfrg-xwing-kem`
+/// specifies: `SHA3-256(ss_M || ss_X || ct_X || pk_X || "\.//^\")`, where
+/// `ct_X` is the 32-byte ephemeral X25519 public key and `pk_X` is the
+/// recipient's 32-byte X25519 public key.
 fn xwing_combine(
     ss_pq: &[u8; 32],
     ss_x25519: &[u8; 32],
@@ -153,6 +214,12 @@ pub struct HybridKemKeyPair {
 }
 
 impl HybridKemKeyPair {
+    /// Generate an X-Wing keypair.
+    ///
+    /// The serialized public key follows `draft-connolly-cfrg-xwing-kem`:
+    /// `ek_M (1184-byte ML-KEM-768) || ek_X (32-byte X25519)`, 1216 bytes total.
+    /// The private blob is an internal encoding of `sk_X || dk_M` and is never
+    /// published.
     pub fn generate() -> Result<Self, CryptoError> {
         let mut rng = OsRng;
         let (mlkem_ek, mlkem_dk) = KG::try_keygen_with_rng(&mut rng).map_err(|e| {
@@ -167,8 +234,8 @@ impl HybridKemKeyPair {
         kem_state.extend_from_slice(&x_priv_bytes[..]);
         kem_state.extend_from_slice(&dk_bytes[..]);
         let mut public_material = Vec::with_capacity(XWING_PUBLIC_KEY_LEN);
-        public_material.extend_from_slice(x_public.as_bytes());
         public_material.extend_from_slice(&ek_bytes);
+        public_material.extend_from_slice(x_public.as_bytes());
         Ok(Self {
             kem_state,
             public_key_b64: B64.encode(public_material),
@@ -176,6 +243,8 @@ impl HybridKemKeyPair {
         })
     }
 
+    /// Rebuild a keypair from its private blob and IETF X-Wing public key,
+    /// rejecting any mismatch between the two halves.
     pub fn from_parts(
         private_key_b64: &str,
         public_key_b64: &str,
@@ -620,6 +689,74 @@ mod tests {
             XWING_KEM_ALG,
         )
         .is_err());
+    }
+
+    #[test]
+    fn xwing_public_key_layout_matches_ietf_draft() {
+        let kem = kem_keypair();
+        let raw = B64.decode(&kem.public_key_b64).expect("public base64");
+        assert_eq!(raw.len(), 1216);
+        assert_eq!(raw.len(), XWING_PUBLIC_KEY_LEN);
+        assert_eq!(MLKEM768_EK_LEN, 1184);
+
+        let (ek_bytes, x_bytes) = raw.split_at(MLKEM768_EK_LEN);
+        let ek: [u8; MLKEM768_EK_LEN] = ek_bytes.try_into().expect("ML-KEM-768 component length");
+        EncapsKey::try_from_bytes(ek)
+            .expect("the first 1184 bytes must parse as an ML-KEM-768 encapsulation key");
+
+        let private = B64.decode(kem.private_key_b64()).expect("private base64");
+        let mut scalar = [0u8; X25519_LEN];
+        scalar.copy_from_slice(&private[..X25519_LEN]);
+        let derived = X25519PublicKey::from(&StaticSecret::from(scalar));
+        assert_eq!(x_bytes, derived.as_bytes().as_slice());
+
+        let mut x_component = [0u8; X25519_LEN];
+        x_component.copy_from_slice(x_bytes);
+        assert_eq!(kem.x25519_public().expect("x25519 public"), x_component);
+    }
+
+    #[test]
+    fn low_order_x25519_public_keys_are_rejected() {
+        let kem = kem_keypair();
+        let raw = B64.decode(&kem.public_key_b64).expect("public base64");
+
+        for low_order in X25519_LOW_ORDER_POINTS {
+            let mut crafted = raw.clone();
+            crafted[MLKEM768_EK_LEN..].copy_from_slice(&low_order);
+            assert!(
+                parse_xwing_public_key(&B64.encode(&crafted)).is_err(),
+                "low-order X25519 component should be rejected: {low_order:?}"
+            );
+        }
+
+        // A non-canonical alias of `p - 1` that only differs in the ignored
+        // top bit of the final byte must be rejected as well.
+        let mut alias = X25519_LOW_ORDER_POINTS[4];
+        alias[X25519_LEN - 1] |= 0x80;
+        let mut crafted = raw;
+        crafted[MLKEM768_EK_LEN..].copy_from_slice(&alias);
+        assert!(seal_envelope(b"secret", &B64.encode(&crafted), b"").is_err());
+    }
+
+    #[test]
+    fn xwing_combine_matches_the_draft_formula() {
+        let ss_pq = [0x11u8; 32];
+        let ss_x = [0x22u8; 32];
+        let ct_x = [0x33u8; X25519_LEN];
+        let pk_x = [0x44u8; X25519_LEN];
+
+        let combined = xwing_combine(&ss_pq, &ss_x, &ct_x, &pk_x);
+        let mut hasher = Sha3_256::new();
+        hasher.update(ss_pq);
+        hasher.update(ss_x);
+        hasher.update(ct_x);
+        hasher.update(pk_x);
+        hasher.update(b"\\.//^\\");
+        let expected = hasher.finalize();
+        assert_eq!(combined.as_slice(), expected.as_slice());
+
+        let swapped = xwing_combine(&ss_pq, &ss_x, &pk_x, &ct_x);
+        assert_ne!(swapped.as_slice(), expected.as_slice());
     }
 
     #[test]

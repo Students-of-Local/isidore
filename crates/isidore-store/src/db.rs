@@ -113,6 +113,34 @@ impl ManifestDb {
         let total_chunks = manifest.total_chunks() as i64;
 
         let conn = self.lock()?;
+
+        // Signature stripping and publisher swap guard: a root already signed
+        // by a publisher may only be replaced by a manifest signed by that same
+        // publisher. Local unsigned manifests cannot clobber signed rows.
+        {
+            let mut stmt = conn
+                .prepare("SELECT manifest_json FROM manifests WHERE merkle_root = ?1")
+                .map_err(db_error)?;
+            let mut rows = stmt.query(params![merkle_root]).map_err(db_error)?;
+            if let Some(row) = rows.next().map_err(db_error)? {
+                let existing_json: String = row.get(0).map_err(db_error)?;
+                let existing = deserialize_manifest(&existing_json)?;
+                if !existing.signature.trim().is_empty() {
+                    if manifest.signature.trim().is_empty() {
+                        return Err(StoreError::Security(format!(
+                            "Refusing to overwrite signed manifest {merkle_root} with an unsigned manifest."
+                        )));
+                    }
+                    if existing.publisher_public_key.trim() != manifest.publisher_public_key.trim()
+                    {
+                        return Err(StoreError::Security(format!(
+                            "Refusing to overwrite manifest {merkle_root} signed by a different publisher_public_key."
+                        )));
+                    }
+                }
+            }
+        }
+
         conn.execute(
             "INSERT INTO manifests
                 (merkle_root, model_id, version, created_at, hash_alg, total_bytes, total_chunks, manifest_json)
@@ -150,12 +178,13 @@ impl ManifestDb {
             ));
         }
 
-        if cleaned.len() == 64 || cleaned.len() == 128 {
-            if let Ok(digest) = validate_digest_hex(cleaned) {
-                if let Some(manifest) = self.get_by_merkle_root(&digest)? {
-                    return Ok(manifest);
-                }
-            }
+        // A valid digest reference can never fall back to a model identifier:
+        // otherwise a hash-shaped `model_id` would let a missing root silently
+        // resolve to an unrelated manifest (Core-H14).
+        if let Ok(digest) = validate_digest_hex(cleaned) {
+            return self.get_by_merkle_root(&digest)?.ok_or_else(|| {
+                StoreError::NotFound(format!("Model manifest '{ref_str}' not found."))
+            });
         }
 
         if let Some(manifest) = self.latest_by_model_id(cleaned)? {
@@ -444,5 +473,104 @@ mod tests {
             db.get_manifest("   "),
             Err(StoreError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn save_manifest_refuses_to_strip_or_swap_a_signature() {
+        let db = ManifestDb::open_in_memory().expect("db");
+        let mut signed = sample_manifest("local/signed", "signed", 1_700_000_000);
+        signed.publisher_public_key = "publisher-key-a".to_string();
+        signed.signature = "signature-a".to_string();
+        db.save_manifest(&signed).expect("save signed manifest");
+
+        let mut unsigned = signed.clone();
+        unsigned.signature = String::new();
+        let error = db
+            .save_manifest(&unsigned)
+            .expect_err("unsigned overwrite must be refused");
+        assert!(matches!(error, StoreError::Security(_)), "{error:?}");
+        assert_eq!(
+            db.get_manifest(&signed.merkle_root)
+                .expect("stored manifest")
+                .signature,
+            "signature-a",
+            "refused write must not mutate the signed row"
+        );
+
+        let mut swapped = signed.clone();
+        swapped.publisher_public_key = "publisher-key-b".to_string();
+        swapped.signature = "signature-b".to_string();
+        let error = db
+            .save_manifest(&swapped)
+            .expect_err("publisher swap must be refused");
+        assert!(matches!(error, StoreError::Security(_)), "{error:?}");
+
+        let mut resigned = signed.clone();
+        resigned.signature = "signature-a2".to_string();
+        db.save_manifest(&resigned)
+            .expect("the same publisher may re-sign a root");
+        assert_eq!(
+            db.get_manifest(&signed.merkle_root)
+                .expect("stored manifest")
+                .signature,
+            "signature-a2"
+        );
+
+        let mut local = sample_manifest("local/local", "local", 1_700_000_000);
+        db.save_manifest(&local).expect("save unsigned manifest");
+        local.publisher_public_key = "publisher-key-a".to_string();
+        local.signature = "signature-local".to_string();
+        db.save_manifest(&local)
+            .expect("an unsigned root may be signed later");
+    }
+
+    #[test]
+    fn digest_lookup_never_falls_back_to_model_id() {
+        let db = ManifestDb::open_in_memory().expect("db");
+        let hash_like_model_id = sha256_hex(b"hash-shaped-model-id");
+        assert_eq!(hash_like_model_id.len(), 64);
+        let manifest = sample_manifest(&hash_like_model_id, "different-seed", 1_700_000_000);
+        assert_ne!(manifest.merkle_root, hash_like_model_id);
+
+        // Layer 1: save_manifest itself rejects a bare 64-hex model_id.
+        assert!(matches!(
+            db.save_manifest(&manifest),
+            Err(StoreError::Invalid(_))
+        ));
+
+        // Layer 2: even if a legacy SQLite row already stored a 64-hex model_id,
+        // a digest lookup misses the Merkle index and must NEVER fall through to
+        // `latest_by_model_id`.
+        let manifest_json = serde_json::to_string(&manifest).expect("json");
+        db.conn
+            .lock()
+            .expect("lock")
+            .execute(
+                "INSERT INTO manifests (
+                    merkle_root, model_id, version, created_at, hash_alg, total_bytes, total_chunks, manifest_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    &manifest.merkle_root,
+                    &hash_like_model_id,
+                    &manifest.metadata.version,
+                    manifest.created_at,
+                    &manifest.hash_alg,
+                    manifest.total_bytes() as i64,
+                    manifest.total_chunks() as i64,
+                    manifest_json,
+                ],
+            )
+            .expect("insert legacy row");
+
+        assert!(matches!(
+            db.get_manifest(&hash_like_model_id),
+            Err(StoreError::NotFound(_))
+        ));
+
+        // The row itself stays reachable at its true Merkle root.
+        let stored = db
+            .get_manifest(&manifest.merkle_root)
+            .expect("by merkle root");
+        assert_eq!(stored.merkle_root, manifest.merkle_root);
     }
 }

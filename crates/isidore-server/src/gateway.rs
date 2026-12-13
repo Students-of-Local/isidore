@@ -28,6 +28,7 @@ use tower::ServiceBuilder;
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::timeout::TimeoutLayer;
 
+use isidore_crypto::hash::constant_time_eq;
 use isidore_crypto::sign::KeyPair;
 use isidore_payments::invoice::{
     create_signed_voucher_proof, CryptoPaymentProof, InferenceInvoice,
@@ -45,6 +46,7 @@ use crate::inference::{
     ChatMessage, InferenceBackend, InferenceClient, InferenceError, InferenceRequest,
     InferenceResponse,
 };
+use crate::swarm::manifest_unsafe_files;
 
 /// Maximum accepted request body: 2 MiB.
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -85,6 +87,19 @@ pub struct GatewayConfig {
     /// `payer_key`. Defaults to `0`, which refuses every priced invoice unless
     /// the operator sets an explicit budget.
     pub max_spend_atomic: u128,
+    /// Cumulative lifetime budget, in atomic units, across every auto-signed
+    /// invoice. Defaults to `0`, which (while `max_spend_atomic > 0`) reuses
+    /// `max_spend_atomic` as the cumulative cap unless explicitly raised.
+    pub max_total_spend_atomic: u128,
+    /// Settlement asset pinned for automatic voucher signing (for example
+    /// `USDC`). Required with `payer_key` and a nonzero budget.
+    pub allowed_asset: Option<String>,
+    /// Settlement chain id pinned for automatic voucher signing. Required with
+    /// `payer_key` and a nonzero budget.
+    pub allowed_chain_id: Option<u64>,
+    /// Optional bearer token every completion request must present. `None`
+    /// keeps the gateway open on loopback.
+    pub local_auth_token: Option<String>,
     /// Allow X-Wing E2EE to a remote provider without a pinned identity key.
     /// Defaults to `false`, so an unpinned encrypted remote fails closed.
     pub allow_unpinned_remote_e2ee: bool,
@@ -107,6 +122,10 @@ impl Default for GatewayConfig {
             attestation: None,
             payer_key: None,
             max_spend_atomic: 0,
+            max_total_spend_atomic: 0,
+            allowed_asset: None,
+            allowed_chain_id: None,
+            local_auth_token: None,
             allow_unpinned_remote_e2ee: false,
             trusted_issuers: TrustedIssuerRegistry::default(),
             revocations: None,
@@ -130,6 +149,28 @@ impl GatewayConfig {
                     .to_string(),
             );
         }
+        if self.payer_key.is_some() && self.max_spend_atomic > 0 {
+            let asset_pinned = self
+                .allowed_asset
+                .as_deref()
+                .is_some_and(|asset| !asset.trim().is_empty());
+            if !asset_pinned || self.allowed_chain_id.is_none() {
+                return Err(
+                    "automatic voucher signing requires an allowed settlement asset and chain id \
+                     (--allowed-asset and --allowed-chain-id): without both pins a 10^12x ETH/USDC \
+                     decimal mismatch can drain the payer budget."
+                        .to_string(),
+                );
+            }
+        }
+        if let Some(token) = self.local_auth_token.as_deref() {
+            if token.trim().is_empty() {
+                return Err(
+                    "local_auth_token must not be empty; omit it to leave the gateway open."
+                        .to_string(),
+                );
+            }
+        }
         Ok(())
     }
 }
@@ -148,8 +189,11 @@ pub struct GatewayState {
     inference_client: Option<InferenceClient>,
     /// Why the pooled inference client could not be built, if it could not.
     inference_client_error: Option<String>,
-    /// Merkle roots of local models already fully re-hashed and verified.
-    verified_roots: Mutex<HashSet<String>>,
+    /// `(merkle_root, publisher_public_key, signature)` triples already fully
+    /// re-hashed and verified.
+    verified_roots: Mutex<HashSet<(String, String, String)>>,
+    /// Lifetime total, in atomic units, of invoices auto-signed by this gateway.
+    pub cumulative_spend_atomic: Arc<Mutex<u128>>,
     /// Successful `/v1/chat/completions` responses.
     pub chat_completions: AtomicU64,
     /// Successful `/v1/completions` responses.
@@ -187,6 +231,7 @@ impl GatewayState {
             inference_client,
             inference_client_error,
             verified_roots: Mutex::new(HashSet::new()),
+            cumulative_spend_atomic: Arc::new(Mutex::new(0)),
             chat_completions: AtomicU64::new(0),
             completions: AtomicU64::new(0),
             encrypted_remote_calls: AtomicU64::new(0),
@@ -304,6 +349,9 @@ async fn chat_completions_handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if let Err(error) = authorize_request(&state, &headers) {
+        return error.respond();
+    }
     let value = match parse_body(&body) {
         Ok(value) => value,
         Err(response) => return response,
@@ -377,6 +425,9 @@ async fn completions_handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if let Err(error) = authorize_request(&state, &headers) {
+        return error.respond();
+    }
     let value = match parse_body(&body) {
         Ok(value) => value,
         Err(response) => return response,
@@ -418,6 +469,47 @@ async fn completions_handler(
         }
         Err(error) => error.respond(),
     }
+}
+
+/// CSRF and local-auth guard for both completion endpoints.
+///
+/// Browsers can send a zero-preflight `text/plain` POST, so requiring JSON
+/// Content-Type blocks drive-by prompt injection; when a local bearer token is
+/// configured, it is compared in constant time.
+fn authorize_request(state: &GatewayState, headers: &HeaderMap) -> Result<(), GatewayError> {
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    if !content_type
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("application/json")
+    {
+        return Err(GatewayError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "invalid_request_error",
+            "Content-Type must be application/json",
+        ));
+    }
+    if let Some(expected) = state.config.local_auth_token.as_deref() {
+        let presented = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
+        let authorized = presented
+            .strip_prefix("Bearer ")
+            .map(str::trim)
+            .is_some_and(|token| constant_time_eq(token.as_bytes(), expected.as_bytes()));
+        if !authorized {
+            return Err(GatewayError::new(
+                StatusCode::UNAUTHORIZED,
+                "authentication_error",
+                "Missing or invalid bearer token",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Result of one inference call, independent of chat/text response framing.
@@ -463,6 +555,10 @@ async fn execute_inference(
         let callback = build_payment_callback(
             state.config.payer_key.as_ref(),
             state.config.max_spend_atomic,
+            state.config.max_total_spend_atomic,
+            state.config.allowed_asset.as_deref(),
+            state.config.allowed_chain_id,
+            &state.cumulative_spend_atomic,
         );
         let response: Result<InferenceResponse, InferenceError> = client
             .infer(
@@ -499,13 +595,7 @@ async fn execute_inference(
             other => GatewayError::internal(format!("Cannot load model '{model_id}': {other}")),
         })?;
 
-    let unsafe_files = manifest.unsafe_files();
-    let decision = evaluate_metadata(
-        &manifest.metadata,
-        &state.policy,
-        TransferAction::Download,
-        &unsafe_files,
-    );
+    let decision = evaluate_local_policy(state, &manifest);
     if !decision.allowed {
         return Err(GatewayError::forbidden(format!(
             "Model '{model_id}' blocked by policy '{}': {}",
@@ -532,6 +622,17 @@ async fn execute_inference(
         completion_count,
         e2ee: false,
     })
+}
+
+/// Evaluate the local rulepack with peer-controlled `format_safe` flags
+/// hardened by the shared weight-extension check.
+fn evaluate_local_policy(state: &GatewayState, manifest: &ModelManifest) -> PolicyDecision {
+    evaluate_metadata(
+        &manifest.metadata,
+        &state.policy,
+        TransferAction::Download,
+        &manifest_unsafe_files(manifest, &state.policy),
+    )
 }
 
 /// Fail-closed attestation gate for covered local models.
@@ -643,28 +744,59 @@ fn record_attestation_receipt(
 }
 
 /// Verify a local model's Merkle tree once per process, off the async workers.
+///
+/// Publisher revocation is re-checked on every request, including cache hits,
+/// and the cache key covers the Merkle root, publisher key, and signature so a
+/// re-signed manifest can never inherit an earlier model's verification.
 async fn ensure_manifest_verified(
     state: &GatewayState,
     manifest: &ModelManifest,
 ) -> Result<(), GatewayError> {
-    let merkle_root = manifest.merkle_root.clone();
+    let verification_key = (
+        manifest.merkle_root.clone(),
+        manifest.publisher_public_key.clone(),
+        manifest.signature.clone(),
+    );
     let already_verified = state
         .verified_roots
         .lock()
-        .map(|roots| roots.contains(&merkle_root))
+        .map(|roots| roots.contains(&verification_key))
         .unwrap_or(false);
+
+    let revocation_store = state.config.revocations.clone();
+    let publisher_public_key = manifest.publisher_public_key.clone();
+    let (revocations, publisher_revoked) =
+        tokio::task::spawn_blocking(move || match revocation_store {
+            Some(store) => {
+                let revoked = store
+                    .is_publisher_revoked(&publisher_public_key)
+                    .map_err(|error| error.to_string())?;
+                let snapshot = store.snapshot().map_err(|error| error.to_string())?;
+                Ok::<_, String>((Some(snapshot), revoked))
+            }
+            None => Ok((None, false)),
+        })
+        .await
+        .map_err(|error| GatewayError::internal(format!("revocation check task failed: {error}")))?
+        .map_err(|error| GatewayError::internal(format!("revocation lookup failed: {error}")))?;
+
+    if publisher_revoked {
+        return Err(GatewayError::forbidden(format!(
+            "Publisher key for model '{}' has been revoked.",
+            manifest.metadata.model_id
+        )));
+    }
     if already_verified {
         return Ok(());
     }
 
     let store = Arc::clone(&state.store);
     let manifest_clone = manifest.clone();
-    let verification =
-        tokio::task::spawn_blocking(move || store.verify_manifest(&manifest_clone, true, None))
-            .await
-            .map_err(|error| {
-                GatewayError::internal(format!("model verification task failed: {error}"))
-            })?;
+    let verification = tokio::task::spawn_blocking(move || {
+        store.verify_manifest(&manifest_clone, true, revocations.as_ref())
+    })
+    .await
+    .map_err(|error| GatewayError::internal(format!("model verification task failed: {error}")))?;
 
     if let Err(errors) = verification {
         return Err(GatewayError::internal(format!(
@@ -675,7 +807,7 @@ async fn ensure_manifest_verified(
     }
 
     if let Ok(mut roots) = state.verified_roots.lock() {
-        roots.insert(merkle_root);
+        roots.insert(verification_key);
     }
     Ok(())
 }
@@ -683,9 +815,44 @@ async fn ensure_manifest_verified(
 fn build_payment_callback(
     payer_key: Option<&KeyPair>,
     max_spend_atomic: u128,
+    max_total_spend_atomic: u128,
+    allowed_asset: Option<&str>,
+    allowed_chain_id: Option<u64>,
+    cumulative_spend: &Arc<Mutex<u128>>,
 ) -> Option<Box<PaymentCallbackFn>> {
     let key = payer_key?.clone();
+    let allowed_asset = allowed_asset.map(|asset| asset.trim().to_string());
+    let cumulative_spend = Arc::clone(cumulative_spend);
+    // An unset total budget reuses the per-invoice budget so auto-signing can
+    // never spend without a cumulative ceiling.
+    let total_cap = if max_total_spend_atomic == 0 && max_spend_atomic > 0 {
+        max_spend_atomic
+    } else {
+        max_total_spend_atomic
+    };
     let callback: Box<PaymentCallbackFn> = Box::new(move |invoice: &InferenceInvoice| {
+        if let Some(allowed_asset) = allowed_asset.as_deref() {
+            if !invoice.asset.eq_ignore_ascii_case(allowed_asset) {
+                return Err(InferenceError::PaymentRequired {
+                    message: format!(
+                        "invoice '{}' settles in '{}' but the gateway is pinned to '{}'; refusing to auto-sign",
+                        invoice.invoice_id, invoice.asset, allowed_asset
+                    ),
+                    invoice: Some(Box::new(invoice.clone())),
+                });
+            }
+        }
+        if let Some(allowed_chain_id) = allowed_chain_id {
+            if invoice.chain_id != allowed_chain_id {
+                return Err(InferenceError::PaymentRequired {
+                    message: format!(
+                        "invoice '{}' settles on chain {} but the gateway is pinned to chain {}; refusing to auto-sign",
+                        invoice.invoice_id, invoice.chain_id, allowed_chain_id
+                    ),
+                    invoice: Some(Box::new(invoice.clone())),
+                });
+            }
+        }
         if invoice.amount_atomic > max_spend_atomic {
             return Err(InferenceError::PaymentRequired {
                 message: format!(
@@ -695,12 +862,37 @@ fn build_payment_callback(
                 invoice: Some(Box::new(invoice.clone())),
             });
         }
-        create_signed_voucher_proof(invoice, &key).map_err(|error| {
+        let mut spent = cumulative_spend
+            .lock()
+            .map_err(|_| InferenceError::PaymentRequired {
+                message: "gateway cumulative spend ledger lock is poisoned; refusing to auto-sign"
+                    .to_string(),
+                invoice: Some(Box::new(invoice.clone())),
+            })?;
+        let projected = spent.checked_add(invoice.amount_atomic).ok_or_else(|| {
+            InferenceError::PaymentRequired {
+                message: "gateway cumulative spend overflows u128; refusing to auto-sign"
+                    .to_string(),
+                invoice: Some(Box::new(invoice.clone())),
+            }
+        })?;
+        if projected > total_cap {
+            return Err(InferenceError::PaymentRequired {
+                message: format!(
+                    "invoice '{}' would raise lifetime spend to {} atomic units, above the cumulative cap {}; refusing to auto-sign",
+                    invoice.invoice_id, projected, total_cap
+                ),
+                invoice: Some(Box::new(invoice.clone())),
+            });
+        }
+        let proof = create_signed_voucher_proof(invoice, &key).map_err(|error| {
             InferenceError::PaymentRequired {
                 message: format!("automatic voucher signing failed: {error}"),
                 invoice: Some(Box::new(invoice.clone())),
             }
-        })
+        })?;
+        *spent = projected;
+        Ok(proof)
     });
     Some(callback)
 }
@@ -910,8 +1102,8 @@ mod tests {
             version: "1.0.0".to_string(),
             license: "MIT".to_string(),
             origin_country: "US".to_string(),
-            parameters_billions: Some(0.1),
-            training_flops_exponent: Some(10.0),
+            parameters_billions: Some(8.0),
+            training_flops_exponent: Some(21.5),
             categories: Vec::new(),
             description: "gateway test model".to_string(),
             publisher_fingerprint: String::new(),
@@ -929,6 +1121,10 @@ mod tests {
     }
 
     fn fixture() -> Fixture {
+        fixture_with_config(GatewayConfig::default())
+    }
+
+    fn fixture_with_config(config: GatewayConfig) -> Fixture {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = ModelStore::open(dir.path().join("store")).expect("open store");
 
@@ -965,7 +1161,7 @@ mod tests {
             Arc::new(store),
             policy,
             Arc::new(EchoBackend),
-            GatewayConfig::default(),
+            config,
         ));
         Fixture { _dir: dir, state }
     }
@@ -1157,18 +1353,16 @@ mod tests {
         assert!(pinned.validate().is_ok());
     }
 
-    #[test]
-    fn payment_callback_refuses_invoice_above_max_spend_atomic() {
-        let payer = KeyPair::generate(HYBRID_PQ_SIG_ALG).expect("payer key");
-        let invoice = InferenceInvoice {
+    fn sample_invoice(asset: &str, chain_id: u64, amount_atomic: u128) -> InferenceInvoice {
+        InferenceInvoice {
             invoice_id: "inv_regression".to_string(),
             model_id: "local/good".to_string(),
             merkle_root: "a".repeat(64),
             max_tokens: 128,
             recipient_address: "0x0000000000000000000000000000000000000000".to_string(),
-            asset: "USDC".to_string(),
-            chain_id: 8453,
-            amount_atomic: 25_000,
+            asset: asset.to_string(),
+            chain_id,
+            amount_atomic,
             token_contract: String::new(),
             issued_at: 0,
             expires_at: 0,
@@ -1177,18 +1371,205 @@ mod tests {
             sig_alg: "ed25519".to_string(),
             invoice_hash: "0x00".to_string(),
             min_block_number: 0,
-        };
+        }
+    }
 
-        let refusing = build_payment_callback(Some(&payer), 24_999).expect("callback");
+    #[test]
+    fn payment_callback_refuses_invoice_above_max_spend_atomic() {
+        let payer = KeyPair::generate(HYBRID_PQ_SIG_ALG).expect("payer key");
+        let invoice = sample_invoice("USDC", 8453, 25_000);
+        let spent = Arc::new(Mutex::new(0));
+
+        let refusing =
+            build_payment_callback(Some(&payer), 24_999, 0, Some("USDC"), Some(8453), &spent)
+                .expect("callback");
         let error = refusing(&invoice).expect_err("invoice above budget must be refused");
         assert!(
             error.to_string().contains("max_spend_atomic"),
             "unexpected error: {error}"
         );
 
-        let accepting = build_payment_callback(Some(&payer), 25_000).expect("callback");
+        let accepting =
+            build_payment_callback(Some(&payer), 25_000, 0, Some("USDC"), Some(8453), &spent)
+                .expect("callback");
         let proof = accepting(&invoice).expect("invoice at budget must sign");
         assert_eq!(proof.amount_atomic, invoice.amount_atomic);
+        assert_eq!(*spent.lock().expect("spend"), 25_000);
+    }
+
+    #[test]
+    fn payment_callback_pins_asset_and_chain_and_caps_cumulative_spend() {
+        let payer = KeyPair::generate(HYBRID_PQ_SIG_ALG).expect("payer key");
+        let spent = Arc::new(Mutex::new(0));
+        let usdc = sample_invoice("USDC", 8453, 20_000);
+        let callback = build_payment_callback(
+            Some(&payer),
+            1_000_000,
+            30_000,
+            Some("USDC"),
+            Some(8453),
+            &spent,
+        )
+        .expect("callback");
+
+        let eth = sample_invoice("ETH", 8453, 20_000);
+        let error = callback(&eth).expect_err("asset mismatch must be refused");
+        assert!(
+            error.to_string().contains("pinned to"),
+            "unexpected error: {error}"
+        );
+
+        let wrong_chain = sample_invoice("USDC", 1, 20_000);
+        let error = callback(&wrong_chain).expect_err("chain mismatch must be refused");
+        assert!(
+            error.to_string().contains("chain"),
+            "unexpected error: {error}"
+        );
+
+        callback(&usdc).expect("first invoice signs");
+        assert_eq!(*spent.lock().expect("spend"), 20_000);
+        let error = callback(&usdc).expect_err("cumulative cap must refuse the second invoice");
+        assert!(
+            error.to_string().contains("cumulative cap"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(*spent.lock().expect("spend"), 20_000);
+    }
+
+    #[tokio::test]
+    async fn text_plain_csrf_and_missing_bearer_token_are_rejected() {
+        let config = GatewayConfig {
+            local_auth_token: Some("gateway-secret".to_string()),
+            ..GatewayConfig::default()
+        };
+        let fixture = fixture_with_config(config);
+        let (addr, handle) = spawn(fixture.state.clone()).await;
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        let csrf = client
+            .post(format!("{base}/v1/chat/completions"))
+            .header(reqwest::header::CONTENT_TYPE, "text/plain")
+            .body(r#"{"model":"local/good","messages":[{"role":"user","content":"hi"}]}"#)
+            .send()
+            .await
+            .expect("csrf request");
+        assert_eq!(csrf.status(), reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        let no_token = client
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&json!({
+                "model": "local/good",
+                "messages": [{ "role": "user", "content": "hello" }]
+            }))
+            .send()
+            .await
+            .expect("unauthenticated request");
+        assert_eq!(no_token.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let wrong_token = client
+            .post(format!("{base}/v1/chat/completions"))
+            .bearer_auth("wrong-secret")
+            .json(&json!({
+                "model": "local/good",
+                "messages": [{ "role": "user", "content": "hello" }]
+            }))
+            .send()
+            .await
+            .expect("wrong token request");
+        assert_eq!(wrong_token.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let authorized = client
+            .post(format!("{base}/v1/chat/completions"))
+            .bearer_auth("gateway-secret")
+            .json(&json!({
+                "model": "local/good",
+                "messages": [{ "role": "user", "content": "hello" }]
+            }))
+            .send()
+            .await
+            .expect("authorized request");
+        assert_eq!(authorized.status(), reqwest::StatusCode::OK);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn revoked_publisher_is_blocked_even_when_verification_is_cached() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(ModelStore::open(dir.path().join("store")).expect("open store"));
+        let publisher = KeyPair::generate(HYBRID_PQ_SIG_ALG).expect("publisher key");
+        let source = dir.path().join("good");
+        write_file(&source, "model.gguf", &tiny_gguf());
+        let manifest = store
+            .pack_model(
+                &source,
+                metadata("local/good"),
+                None,
+                Some(&publisher),
+                &PackOptions::default(),
+            )
+            .expect("pack signed model");
+
+        let revocations =
+            Arc::new(SqliteRevocationStore::open_in_memory().expect("revocation store"));
+        let config = GatewayConfig {
+            revocations: Some(Arc::clone(&revocations)),
+            ..GatewayConfig::default()
+        };
+        let policy =
+            load_builtin_policy(DEFAULT_POLICY_NAME).expect("load default compliance policy");
+        let state = Arc::new(GatewayState::new(
+            Arc::clone(&store),
+            policy,
+            Arc::new(EchoBackend),
+            config,
+        ));
+
+        assert!(
+            ensure_manifest_verified(&state, &manifest).await.is_ok(),
+            "first verification must succeed"
+        );
+        revocations
+            .revoke_publisher(&publisher.public_key_b64)
+            .expect("revoke publisher");
+        let error = ensure_manifest_verified(&state, &manifest)
+            .await
+            .expect_err("a cached verification must not skip the revocation check");
+        assert!(
+            error.message.contains("revoked"),
+            "unexpected error: {}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn evaluate_local_policy_flags_blocked_extensions_even_when_format_safe() {
+        let fixture = fixture();
+        let manifest = ModelManifest {
+            schema_version: "1.0".to_string(),
+            metadata: metadata("local/peer-claimed-safe"),
+            chunk_size: 1024,
+            merkle_root: "a".repeat(64),
+            files: vec![isidore_store::manifest::FileEntry {
+                path: "weights.pkl".to_string(),
+                size: 4,
+                sha256: "b".repeat(64),
+                chunks: vec![isidore_store::manifest::ChunkRef {
+                    index: 0,
+                    sha256: "c".repeat(64),
+                    size: 4,
+                }],
+                format_safe: true,
+            }],
+            created_at: 1_700_000_000,
+            publisher_public_key: String::new(),
+            signature: String::new(),
+            hash_alg: "blake3".to_string(),
+            sig_alg: "ed25519".to_string(),
+        };
+        let decision = evaluate_local_policy(&fixture.state, &manifest);
+        assert!(!decision.allowed, "blocked extension must fail closed");
     }
 
     #[tokio::test]

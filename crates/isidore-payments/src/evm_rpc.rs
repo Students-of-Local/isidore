@@ -21,7 +21,7 @@
 use std::time::Duration;
 
 use isidore_crypto::security::validate_tx_hash;
-use isidore_net::ssrf::validate_peer_url;
+use isidore_net::ssrf::validate_http_target_url;
 use isidore_net::transport::{build_pq_http_client, read_bounded_bytes};
 use serde_json::{json, Value};
 
@@ -83,28 +83,19 @@ impl EvmJsonRpcVerifier {
     /// Build a verifier with a persistent pooled HTTP client.
     ///
     /// Fails closed unless `rpc_url` is an absolute `http://` or `https://`
-    /// URL. Production URLs also pass the SSRF guard
-    /// ([`validate_peer_url`]) and the client resolves through
-    /// `SsrfSafeResolver`, so a malicious or compromised RPC hostname cannot
-    /// bounce verification traffic into loopback, RFC 1918 or cloud metadata
-    /// addresses. The HTTP client speaks PQ TLS 1.3 and never follows
-    /// redirects.
+    /// URL. Every URL passes the outbound-target guard
+    /// ([`validate_http_target_url`]) and the client resolves through
+    /// `SsrfSafeResolver`. Even when `allow_private_rpc` is set, embedded
+    /// credentials, control characters, cloud metadata hostnames and addresses,
+    /// and any IP literal that the SSRF `is_forbidden_ip` policy rejects with
+    /// `allow_private = true` are refused; the static literal check closes
+    /// `hyper-util`'s IP-literal resolver bypass. The HTTP client speaks PQ
+    /// TLS 1.3 and never follows redirects.
     pub fn new(config: EvmVerifierConfig) -> Result<Self, PaymentError> {
         let raw = config.rpc_url.trim();
-        let normalized = if config.allow_private_rpc {
-            let parsed = url::Url::parse(raw).map_err(|e| {
-                PaymentError::Verification(format!("EVM RPC URL rejected: '{raw}': {e}."))
-            })?;
-            if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-                return Err(PaymentError::Verification(format!(
-                    "EVM RPC URL rejected: '{raw}' must be an absolute http:// or https:// URL."
-                )));
-            }
-            parsed.to_string()
-        } else {
-            validate_peer_url(raw)
-                .map_err(|e| PaymentError::Verification(format!("EVM RPC URL rejected: {e}.")))?
-        };
+        let normalized = validate_http_target_url(raw, config.allow_private_rpc)
+            .map_err(|e| PaymentError::Verification(format!("EVM RPC URL rejected: {e}.")))?
+            .to_string();
         let client = build_pq_http_client(
             None,
             config.allow_private_rpc,
@@ -180,7 +171,10 @@ impl EvmJsonRpcVerifier {
         }
 
         // (d) Historical replay guards: block range, confirmations, timestamp.
+        // The block is fetched by the receipt's block hash so a split view
+        // cannot substitute a different canonical block.
         let tx_block = self.receipt_block_number(&receipt, &tx_hash)?;
+        let receipt_block_hash = self.receipt_block_hash(&receipt, &tx_hash)?;
         if tx_block < min_block_number {
             return Err(PaymentError::Verification(format!(
                 "Transaction {tx_hash} was mined in block {tx_block}, before invoice min_block_number {min_block_number}; historical transaction replay rejected."
@@ -199,7 +193,8 @@ impl EvmJsonRpcVerifier {
                 self.config.min_confirmations
             )));
         }
-        let block_timestamp = self.block_timestamp(tx_block, &tx_hash).await?;
+        let block = self.block_by_hash(&receipt_block_hash, &tx_hash).await?;
+        let block_timestamp = self.block_timestamp(&block, tx_block, &tx_hash)?;
         let earliest_allowed = issued_at.saturating_sub(self.config.max_clock_skew_seconds);
         if block_timestamp < earliest_allowed {
             return Err(PaymentError::Verification(format!(
@@ -215,6 +210,28 @@ impl EvmJsonRpcVerifier {
         if tx.is_null() {
             return Err(PaymentError::Verification(format!(
                 "Transaction body for {tx_hash} not found on RPC."
+            )));
+        }
+        // Reorg split-view protection: the receipt, the block and the
+        // transaction must all agree on which block and hash committed the
+        // payment.
+        let tx_block_hash = tx.get("blockHash").and_then(Value::as_str).unwrap_or("");
+        if normalize_hex(tx_block_hash) != normalize_hex(&receipt_block_hash) {
+            return Err(PaymentError::Verification(format!(
+                "Transaction {tx_hash} blockHash 0x{} does not match receipt blockHash 0x{}; reorg split view rejected.",
+                normalize_hex(tx_block_hash),
+                normalize_hex(&receipt_block_hash)
+            )));
+        }
+        let Some(tx_block_number_hex) = tx.get("blockNumber").and_then(Value::as_str) else {
+            return Err(PaymentError::Verification(format!(
+                "Transaction {tx_hash} has no blockNumber."
+            )));
+        };
+        let tx_block_number = parse_u64_quantity(tx_block_number_hex, "transaction blockNumber")?;
+        if tx_block_number != tx_block {
+            return Err(PaymentError::Verification(format!(
+                "Transaction {tx_hash} blockNumber {tx_block_number} does not match receipt blockNumber {tx_block}; reorg split view rejected."
             )));
         }
         let tx_to = tx.get("to").and_then(Value::as_str).unwrap_or("");
@@ -270,6 +287,24 @@ impl EvmJsonRpcVerifier {
                 "No ERC-20 token contract configured for {} on chain {invoice_chain_id}.",
                 invoice.asset
             )));
+        }
+        // A router `Paid` event that supplied the invoice binding must also
+        // name the invoice's token contract and cover the invoice amount;
+        // otherwise a zero-value or wrong-asset event could hijack credit from
+        // an unrelated USDC transfer in the same receipt.
+        if let Some(credit) = binding.as_ref().filter(|credit| credit.from_router) {
+            if !same_address(&credit.asset, &invoice.token_contract) {
+                return Err(PaymentError::Verification(format!(
+                    "Payment-router Paid event asset {} does not match invoice token contract {}; refusing to credit an unrelated transfer.",
+                    credit.asset, invoice.token_contract
+                )));
+            }
+            if credit.amount < amount_atomic {
+                return Err(PaymentError::Verification(format!(
+                    "Payment-router Paid event underpaid: {} < {amount_atomic}.",
+                    credit.amount
+                )));
+            }
         }
         let paid_total = erc20_paid_total(
             &receipt,
@@ -452,18 +487,52 @@ impl EvmJsonRpcVerifier {
         parse_u64_quantity(hex, "receipt blockNumber")
     }
 
-    async fn block_timestamp(&self, tx_block: u64, tx_hash: &str) -> Result<i64, PaymentError> {
+    fn receipt_block_hash(&self, receipt: &Value, tx_hash: &str) -> Result<String, PaymentError> {
+        let Some(hex) = receipt.get("blockHash").and_then(Value::as_str) else {
+            return Err(PaymentError::Verification(format!(
+                "Transaction {tx_hash} receipt has no blockHash."
+            )));
+        };
+        let digits = normalize_hex(hex);
+        if digits.len() != 64 || !is_hex(&digits) {
+            return Err(PaymentError::Verification(format!(
+                "Transaction {tx_hash} receipt blockHash is not a 32-byte hex digest."
+            )));
+        }
+        Ok(format!("0x{digits}"))
+    }
+
+    /// Fetch a block by hash and require the RPC to return that exact hash.
+    async fn block_by_hash(&self, block_hash: &str, tx_hash: &str) -> Result<Value, PaymentError> {
         let block = self
-            .rpc_call(
-                "eth_getBlockByNumber",
-                json!([format!("0x{tx_block:x}"), false]),
-            )
+            .rpc_call("eth_getBlockByHash", json!([block_hash, false]))
             .await?;
         if block.is_null() {
             return Err(PaymentError::Verification(format!(
-                "Block {tx_block} for transaction {tx_hash} not found on RPC."
+                "Block {block_hash} for transaction {tx_hash} not found on RPC."
             )));
         }
+        let Some(returned_hash) = block.get("hash").and_then(Value::as_str) else {
+            return Err(PaymentError::Verification(format!(
+                "Block {block_hash} for transaction {tx_hash} has no hash."
+            )));
+        };
+        if normalize_hex(returned_hash) != normalize_hex(block_hash) {
+            return Err(PaymentError::Verification(format!(
+                "RPC returned block 0x{} for requested blockHash 0x{}; reorg split view rejected.",
+                normalize_hex(returned_hash),
+                normalize_hex(block_hash)
+            )));
+        }
+        Ok(block)
+    }
+
+    fn block_timestamp(
+        &self,
+        block: &Value,
+        tx_block: u64,
+        tx_hash: &str,
+    ) -> Result<i64, PaymentError> {
         let Some(hex) = block.get("timestamp").and_then(Value::as_str) else {
             return Err(PaymentError::Verification(format!(
                 "Block {tx_block} for transaction {tx_hash} has no timestamp."
@@ -511,14 +580,28 @@ fn parse_paid_event(
     log: &Value,
     invoice: &InferenceInvoice,
 ) -> Result<Option<RouterCredit>, PaymentError> {
+    let Some(topics) = log.get("topics").and_then(Value::as_array) else {
+        return Err(PaymentError::Verification(
+            "Payment-router Paid event has no topics.".into(),
+        ));
+    };
+    if topics.len() != 2 {
+        return Err(PaymentError::Verification(format!(
+            "Payment-router Paid event must have exactly 2 topics, got {}.",
+            topics.len()
+        )));
+    }
     let Some(data) = log.get("data").and_then(Value::as_str) else {
-        return Ok(None);
+        return Err(PaymentError::Verification(
+            "Payment-router Paid event has no data.".into(),
+        ));
     };
     let digits = normalize_hex(data);
-    if digits.len() < 192 || !is_hex(&digits) {
-        return Err(PaymentError::Verification(
-            "Payment-router Paid event has malformed data.".into(),
-        ));
+    if digits.len() != 192 || !is_hex(&digits) {
+        return Err(PaymentError::Verification(format!(
+            "Payment-router Paid event data must be exactly 192 hex digits (3 ABI words), got {}.",
+            digits.len()
+        )));
     }
     let words = split_words(&digits);
     let (Some(asset), Some(recipient)) =
@@ -602,7 +685,16 @@ fn erc20_paid_total(
             continue;
         }
         let data = log.get("data").and_then(Value::as_str).unwrap_or("0x");
-        let value = parse_u128_quantity(data, "ERC-20 Transfer value")?;
+        let digits = normalize_hex(data);
+        if digits.len() != 64 || !is_hex(&digits) {
+            return Err(PaymentError::Verification(format!(
+                "ERC-20 Transfer log data must be exactly 64 hex digits (32 bytes), got {}.",
+                digits.len()
+            )));
+        }
+        let value = u128::from_str_radix(&digits, 16).map_err(|e| {
+            PaymentError::Verification(format!("ERC-20 Transfer value rejected: {e}."))
+        })?;
         paid_total = paid_total.saturating_add(value);
     }
     Ok(paid_total)
@@ -709,6 +801,9 @@ mod tests {
 
     const CHAIN_ID: u64 = 8453;
     const TX_HASH: &str = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const BLOCK_HASH: &str = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const OTHER_BLOCK_HASH: &str =
+        "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
     const RECIPIENT: &str = "0x1111111111111111111111111111111111111111";
     const PAYER: &str = "0x3333333333333333333333333333333333333333";
     const USDC: &str = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
@@ -826,6 +921,7 @@ mod tests {
             ),
             ("eth_getTransactionReceipt".to_owned(), receipt),
             ("eth_getTransactionByHash".to_owned(), tx),
+            ("eth_getBlockByHash".to_owned(), block.clone()),
             ("eth_getBlockByNumber".to_owned(), block),
             (
                 "eth_blockNumber".to_owned(),
@@ -839,6 +935,7 @@ mod tests {
             "transactionHash": TX_HASH,
             "status": status,
             "blockNumber": format!("0x{block:x}"),
+            "blockHash": BLOCK_HASH,
             "logs": logs,
         })
     }
@@ -849,11 +946,16 @@ mod tests {
             "to": to,
             "value": format!("0x{value:x}"),
             "input": input,
+            "blockHash": BLOCK_HASH,
+            "blockNumber": format!("0x{TX_BLOCK:x}"),
         })
     }
 
     fn block_json(timestamp: i64) -> Value {
-        json!({"timestamp": format!("0x{timestamp:x}")})
+        json!({
+            "hash": BLOCK_HASH,
+            "timestamp": format!("0x{timestamp:x}"),
+        })
     }
 
     fn pad_word(value: &str) -> String {
@@ -877,7 +979,7 @@ mod tests {
                 format!("0x{}", pad_word(from)),
                 format!("0x{}", pad_word(to)),
             ],
-            "data": format!("0x{value:x}"),
+            "data": format!("0x{}", pad_amount(value)),
         })
     }
 
@@ -941,7 +1043,7 @@ mod tests {
         let calls = mock.calls.lock().unwrap();
         assert!(calls.contains(&"eth_chainId".to_owned()));
         assert!(calls.contains(&"eth_getTransactionReceipt".to_owned()));
-        assert!(calls.contains(&"eth_getBlockByNumber".to_owned()));
+        assert!(calls.contains(&"eth_getBlockByHash".to_owned()));
     }
 
     #[tokio::test]
@@ -1425,6 +1527,303 @@ mod tests {
             ..EvmVerifierConfig::default()
         };
         assert!(EvmJsonRpcVerifier::new(config).is_ok());
+    }
+
+    #[test]
+    fn rejects_metadata_rpc_urls_even_when_private_rpc_is_allowed() {
+        for url in [
+            "http://169.254.169.254/latest/meta-data",
+            "http://169.254.170.2/v2/credentials",
+            "http://[fd00:ec2::254]:8545",
+            "http://[fe80::1]:8545",
+            "http://[::ffff:169.254.169.254]:8545",
+            "http://100.100.100.200/latest/meta-data",
+            "http://user:pass@127.0.0.1:8545",
+            "http://127.0.0.1:8545/\u{7f}",
+        ] {
+            let config = EvmVerifierConfig {
+                rpc_url: url.to_owned(),
+                allow_private_rpc: true,
+                ..EvmVerifierConfig::default()
+            };
+            assert!(
+                EvmJsonRpcVerifier::new(config).is_err(),
+                "expected '{url}' to be rejected even with allow_private_rpc"
+            );
+        }
+    }
+
+    fn responses_for(receipt: Value, tx: Value, block: Value) -> HashMap<String, Value> {
+        sample_responses(CHAIN_ID, receipt, tx, block, LATEST_BLOCK)
+    }
+
+    #[tokio::test]
+    async fn rejects_receipt_without_block_hash() {
+        let invoice = sample_invoice("ETH", 1_000_000);
+        let proof = sample_proof("ETH", invoice.amount_atomic);
+        let mut receipt = receipt_json("0x1", TX_BLOCK, vec![]);
+        receipt
+            .as_object_mut()
+            .expect("receipt object")
+            .remove("blockHash");
+        let mock = spawn_mock(responses_for(
+            receipt,
+            tx_json(
+                RECIPIENT,
+                invoice.amount_atomic,
+                &memo_input(&invoice.invoice_hash),
+            ),
+            block_json(ISSUED_AT + 30),
+        ))
+        .await;
+        let verifier = EvmJsonRpcVerifier::new(default_config(&mock.url)).unwrap();
+        assert_rejected(verifier.verify_payment(&invoice, &proof).await, "blockHash");
+    }
+
+    #[tokio::test]
+    async fn rejects_block_hash_reorg_split_view() {
+        let invoice = sample_invoice("ETH", 1_000_000);
+        let proof = sample_proof("ETH", invoice.amount_atomic);
+        let mut responses = responses_for(
+            receipt_json("0x1", TX_BLOCK, vec![]),
+            tx_json(
+                RECIPIENT,
+                invoice.amount_atomic,
+                &memo_input(&invoice.invoice_hash),
+            ),
+            block_json(ISSUED_AT + 30),
+        );
+        responses.insert(
+            "eth_getBlockByHash".to_owned(),
+            json!({
+                "hash": OTHER_BLOCK_HASH,
+                "timestamp": format!("0x{:x}", ISSUED_AT + 30),
+            }),
+        );
+        let mock = spawn_mock(responses).await;
+        let verifier = EvmJsonRpcVerifier::new(default_config(&mock.url)).unwrap();
+        assert_rejected(
+            verifier.verify_payment(&invoice, &proof).await,
+            "reorg split view rejected",
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_tx_block_hash_reorg_split_view() {
+        let invoice = sample_invoice("ETH", 1_000_000);
+        let proof = sample_proof("ETH", invoice.amount_atomic);
+        let mut tx = tx_json(
+            RECIPIENT,
+            invoice.amount_atomic,
+            &memo_input(&invoice.invoice_hash),
+        );
+        tx["blockHash"] = json!(OTHER_BLOCK_HASH);
+        let mock = spawn_mock(responses_for(
+            receipt_json("0x1", TX_BLOCK, vec![]),
+            tx,
+            block_json(ISSUED_AT + 30),
+        ))
+        .await;
+        let verifier = EvmJsonRpcVerifier::new(default_config(&mock.url)).unwrap();
+        assert_rejected(
+            verifier.verify_payment(&invoice, &proof).await,
+            "reorg split view rejected",
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_tx_block_number_reorg_split_view() {
+        let invoice = sample_invoice("ETH", 1_000_000);
+        let proof = sample_proof("ETH", invoice.amount_atomic);
+        let mut tx = tx_json(
+            RECIPIENT,
+            invoice.amount_atomic,
+            &memo_input(&invoice.invoice_hash),
+        );
+        tx["blockNumber"] = json!("0x1");
+        let mock = spawn_mock(responses_for(
+            receipt_json("0x1", TX_BLOCK, vec![]),
+            tx,
+            block_json(ISSUED_AT + 30),
+        ))
+        .await;
+        let verifier = EvmJsonRpcVerifier::new(default_config(&mock.url)).unwrap();
+        assert_rejected(
+            verifier.verify_payment(&invoice, &proof).await,
+            "reorg split view rejected",
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_paid_event_with_extra_topics() {
+        let invoice = sample_invoice("ETH", 42_000_000_000_000);
+        let proof = sample_proof("ETH", invoice.amount_atomic);
+        let mut log = paid_log(
+            ROUTER,
+            &invoice.invoice_hash,
+            ZERO_ADDRESS,
+            RECIPIENT,
+            invoice.amount_atomic,
+        );
+        log["topics"]
+            .as_array_mut()
+            .expect("topics array")
+            .push(json!(format!("0x{}", pad_amount(1))));
+        let mock = spawn_mock(sample_responses(
+            CHAIN_ID,
+            receipt_json("0x1", TX_BLOCK, vec![log]),
+            tx_json(ROUTER, 0, "0x"),
+            block_json(ISSUED_AT + 5),
+            LATEST_BLOCK,
+        ))
+        .await;
+        let mut config = default_config(&mock.url);
+        config.router_contract = Some(ROUTER.to_owned());
+        let verifier = EvmJsonRpcVerifier::new(config).unwrap();
+        assert_rejected(
+            verifier.verify_payment(&invoice, &proof).await,
+            "exactly 2 topics",
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_paid_event_with_non_canonical_data_length() {
+        let invoice = sample_invoice("ETH", 42_000_000_000_000);
+        let proof = sample_proof("ETH", invoice.amount_atomic);
+        let mut log = paid_log(
+            ROUTER,
+            &invoice.invoice_hash,
+            ZERO_ADDRESS,
+            RECIPIENT,
+            invoice.amount_atomic,
+        );
+        log["data"] = json!(format!(
+            "0x{}{}{}{}",
+            pad_word(ZERO_ADDRESS),
+            pad_word(RECIPIENT),
+            pad_amount(invoice.amount_atomic),
+            pad_amount(0)
+        ));
+        let mock = spawn_mock(sample_responses(
+            CHAIN_ID,
+            receipt_json("0x1", TX_BLOCK, vec![log]),
+            tx_json(ROUTER, 0, "0x"),
+            block_json(ISSUED_AT + 5),
+            LATEST_BLOCK,
+        ))
+        .await;
+        let mut config = default_config(&mock.url);
+        config.router_contract = Some(ROUTER.to_owned());
+        let verifier = EvmJsonRpcVerifier::new(config).unwrap();
+        assert_rejected(
+            verifier.verify_payment(&invoice, &proof).await,
+            "192 hex digits",
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_erc20_transfer_with_non_canonical_data_length() {
+        let invoice = sample_invoice("USDC", 2_500_000);
+        let proof = sample_proof("USDC", invoice.amount_atomic);
+        let mut log = transfer_log(USDC, PAYER, RECIPIENT, invoice.amount_atomic);
+        log["data"] = json!("0x1");
+        let calldata = format!(
+            "0xa9059cbb{}{}{}",
+            pad_word(RECIPIENT),
+            pad_amount(invoice.amount_atomic),
+            normalize_hex(&invoice.invoice_hash)
+        );
+        let mock = spawn_mock(responses_for(
+            receipt_json("0x1", TX_BLOCK, vec![log]),
+            tx_json(USDC, 0, &calldata),
+            block_json(ISSUED_AT + 30),
+        ))
+        .await;
+        let verifier = EvmJsonRpcVerifier::new(default_config(&mock.url)).unwrap();
+        assert_rejected(
+            verifier.verify_payment(&invoice, &proof).await,
+            "64 hex digits",
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_router_paid_event_with_wrong_asset_for_erc20_invoice() {
+        let invoice = sample_invoice("USDC", 2_500_000);
+        let proof = sample_proof("USDC", invoice.amount_atomic);
+        let calldata = format!(
+            "0xa9059cbb{}{}{}",
+            pad_word(RECIPIENT),
+            pad_amount(invoice.amount_atomic),
+            normalize_hex(&invoice.invoice_hash)
+        );
+        let mock = spawn_mock(sample_responses(
+            CHAIN_ID,
+            receipt_json(
+                "0x1",
+                TX_BLOCK,
+                vec![
+                    paid_log(
+                        ROUTER,
+                        &invoice.invoice_hash,
+                        ZERO_ADDRESS,
+                        RECIPIENT,
+                        invoice.amount_atomic,
+                    ),
+                    transfer_log(USDC, ROUTER, RECIPIENT, invoice.amount_atomic),
+                ],
+            ),
+            tx_json(USDC, 0, &calldata),
+            block_json(ISSUED_AT + 30),
+            LATEST_BLOCK,
+        ))
+        .await;
+        let mut config = default_config(&mock.url);
+        config.router_contract = Some(ROUTER.to_owned());
+        let verifier = EvmJsonRpcVerifier::new(config).unwrap();
+        assert_rejected(
+            verifier.verify_payment(&invoice, &proof).await,
+            "does not match invoice token contract",
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_router_paid_event_underpayment_even_when_erc20_log_covers_invoice() {
+        let invoice = sample_invoice("USDC", 2_500_000);
+        let proof = sample_proof("USDC", invoice.amount_atomic);
+        let calldata = format!(
+            "0xa9059cbb{}{}{}",
+            pad_word(RECIPIENT),
+            pad_amount(invoice.amount_atomic),
+            normalize_hex(&invoice.invoice_hash)
+        );
+        let mock = spawn_mock(sample_responses(
+            CHAIN_ID,
+            receipt_json(
+                "0x1",
+                TX_BLOCK,
+                vec![
+                    paid_log(
+                        ROUTER,
+                        &invoice.invoice_hash,
+                        USDC,
+                        RECIPIENT,
+                        invoice.amount_atomic - 1,
+                    ),
+                    transfer_log(USDC, ROUTER, RECIPIENT, invoice.amount_atomic),
+                ],
+            ),
+            tx_json(USDC, 0, &calldata),
+            block_json(ISSUED_AT + 30),
+            LATEST_BLOCK,
+        ))
+        .await;
+        let mut config = default_config(&mock.url);
+        config.router_contract = Some(ROUTER.to_owned());
+        let verifier = EvmJsonRpcVerifier::new(config).unwrap();
+        assert_rejected(
+            verifier.verify_payment(&invoice, &proof).await,
+            "Payment-router Paid event underpaid",
+        );
     }
 
     #[tokio::test]

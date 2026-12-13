@@ -1,0 +1,201 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:isidore:schema:manifest:v1",
+  "title": "Isidore Model Manifest",
+  "description": "Wire form of the Isidore v1 ModelManifest. Field names, types and optionality mirror crates/isidore-store/src/manifest.rs. The publisher signature covers the signable payload defined by section 4.3 of ISIDORE-SPEC-v1.md, not this document verbatim.",
+  "$comment": "Readers MUST ignore unknown non-PII properties for forward compatibility. Implementations MUST enforce the semantic rules that JSON Schema cannot express: Merkle root recomputation, chunk size sums, duplicate path rejection, publisher revocation, and signature verification.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "metadata",
+    "chunk_size",
+    "merkle_root",
+    "files",
+    "created_at"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "pattern": "^1(\\.[0-9]+)?$",
+      "description": "Must be major version 1. Accepts '1' or '1.<minor>'."
+    },
+    "metadata": {
+      "$ref": "#/$defs/modelMetadata"
+    },
+    "chunk_size": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18446744073709551615,
+      "description": "Declared chunk size in bytes (usize)."
+    },
+    "merkle_root": {
+      "$ref": "#/$defs/digestLower"
+    },
+    "files": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/fileEntry"
+      }
+    },
+    "created_at": {
+      "type": "integer",
+      "minimum": -9223372036854775808,
+      "maximum": 9223372036854775807,
+      "description": "Unix creation time in seconds (i64)."
+    },
+    "publisher_public_key": {
+      "type": "string",
+      "default": "",
+      "description": "Standard base64 publisher public key. Empty for an unsigned local manifest."
+    },
+    "signature": {
+      "type": "string",
+      "default": "",
+      "description": "Standard base64 signature over the signable payload. Empty for an unsigned local manifest."
+    },
+    "hash_alg": {
+      "type": "string",
+      "enum": ["sha256", "sha512", "sha3_256", "sha3_512", "blake2b", "blake3"],
+      "default": "sha256",
+      "description": "Manifest digest algorithm. Omitted in the signable payload when equal to sha256."
+    },
+    "sig_alg": {
+      "type": "string",
+      "enum": ["ed25519", "ml-dsa-65", "ed25519+ml-dsa-65"],
+      "default": "ed25519",
+      "description": "Publisher signature algorithm. Omitted in the signable payload when equal to ed25519."
+    }
+  },
+  "$defs": {
+    "modelMetadata": {
+      "type": "object",
+      "required": [
+        "model_id",
+        "origin_country",
+        "parameters_billions",
+        "training_flops_exponent"
+      ],
+      "properties": {
+        "model_id": {
+          "type": "string",
+          "pattern": "^(?![0-9A-Fa-f]{64}$)(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9._-]{0,63}(/[A-Za-z0-9][A-Za-z0-9._-]{0,63})?$",
+          "description": "Either 'name' or 'owner/name'. Segments are 1 to 64 ASCII alphanumerics, '.', '_' or '-', start alphanumeric, and the identifier must not contain '..' anywhere. A bare 64-character hex digest is rejected."
+        },
+        "version": {
+          "type": "string",
+          "default": "1.0.0"
+        },
+        "license": {
+          "type": "string",
+          "default": ""
+        },
+        "origin_country": {
+          "type": "string",
+          "description": "ISO 3166-1 alpha-2 style country code. Compared case-insensitively after trimming. Missing, empty, 'UNKNOWN' or 'UNSPECIFIED' triggers fail-closed classification under a fail-closed rulepack."
+        },
+        "parameters_billions": {
+          "type": ["number", "null"],
+          "description": "Parameter count in billions as an IEEE-754 binary64, or null when unknown. The signable payload preserves this as a JSON number (for example 7.0), never as a string. Non-finite values cannot appear in JSON and MUST be rejected if introduced in memory."
+        },
+        "training_flops_exponent": {
+          "type": ["number", "null"],
+          "description": "Base-10 exponent of cumulative training compute, or null when unknown. IEEE-754 binary64."
+        },
+        "categories": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Free-form capability categories, compared case-insensitively after trimming."
+        },
+        "description": {
+          "type": "string",
+          "default": ""
+        },
+        "publisher_fingerprint": {
+          "type": "string",
+          "default": "",
+          "description": "Optional short publisher fingerprint. Not used for cryptographic verification."
+        }
+      }
+    },
+    "fileEntry": {
+      "type": "object",
+      "required": ["path", "size", "sha256", "chunks"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "pattern": "^(?!/)(?!.*//)(?!.*/$)(?!.*\\u0000)(?!.*\\\\)(?!.*:)(?:(?!\\.{1,2}(?:/|$))[^\\u0000\\\\:])+$",
+          "description": "Manifest-relative path. No absolute prefix, no backslash, no NUL, no colon, no empty, '.', or '..' component."
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615,
+          "description": "Declared file size in bytes. MUST equal the sum of chunk sizes."
+        },
+        "sha256": {
+          "$ref": "#/$defs/digestAnyCase",
+          "description": "Full-file digest under manifest hash_alg. The historical field name 'sha256' is retained even when hash_alg is not sha256."
+        },
+        "chunks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/chunkRef"
+          }
+        },
+        "format_safe": {
+          "type": "boolean",
+          "default": true,
+          "description": "False when deep scanning flags the file as an unsafe weight format."
+        }
+      }
+    },
+    "chunkRef": {
+      "type": "object",
+      "required": ["index", "sha256", "size"],
+      "properties": {
+        "index": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615,
+          "description": "Zero-based chunk index within its file."
+        },
+        "sha256": {
+          "$ref": "#/$defs/digestAnyCase",
+          "description": "Chunk digest under manifest hash_alg, stored under the historical 'sha256' name."
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        }
+      }
+    },
+    "digestLower": {
+      "type": "string",
+      "anyOf": [
+        {
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        {
+          "pattern": "^[0-9a-f]{128}$"
+        }
+      ],
+      "description": "64 lowercase hex characters (256-bit) or 128 (512-bit). The Merkle root is compared byte-for-byte against a recomputed lowercase root."
+    },
+    "digestAnyCase": {
+      "type": "string",
+      "anyOf": [
+        {
+          "pattern": "^[0-9a-fA-F]{64}$"
+        },
+        {
+          "pattern": "^[0-9a-fA-F]{128}$"
+        }
+      ],
+      "description": "64 or 128 hexadecimal characters. Parsers accept mixed case and normalize to lowercase; canonical output is lowercase."
+    }
+  }
+}

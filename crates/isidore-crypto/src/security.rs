@@ -53,12 +53,22 @@ pub fn validate_schema_version(schema_version: &str) -> Result<String, SecurityE
 ///
 /// Each segment must start with an ASCII alphanumeric, contain at most 64
 /// characters drawn from ASCII alphanumerics, `.`, `_`, or `-`, and no segment
-/// may contain `..`. The trimmed input is returned on success.
+/// may contain `..`. A single-segment 64- or 128-character hex digest is
+/// rejected so a bare digest can never be confused with a model id (the same
+/// shape as a Merkle root). The trimmed input is returned on success.
 pub fn validate_model_id(model_id: &str) -> Result<String, SecurityError> {
     let cleaned = model_id.trim();
     if cleaned.is_empty() || cleaned.contains("..") {
         return Err(SecurityError::Rejected(format!(
             "Model identifier rejected: '{model_id}'."
+        )));
+    }
+    let digest_shaped = !cleaned.contains('/')
+        && (cleaned.len() == 64 || cleaned.len() == 128)
+        && cleaned.bytes().all(|b| b.is_ascii_hexdigit());
+    if digest_shaped {
+        return Err(SecurityError::Rejected(format!(
+            "Model identifier rejected: '{model_id}' is a bare digest, not a model identifier."
         )));
     }
     let segs: Vec<&str> = cleaned.split('/').collect();
@@ -284,6 +294,35 @@ mod tests {
             "Meta-Llama_3.1/7B-instruct"
         );
         assert_eq!(validate_model_id("  tiny  ").unwrap(), "tiny");
+    }
+
+    #[test]
+    fn model_id_rejects_bare_digest_shaped_names() {
+        let sha256 = "a".repeat(64);
+        let sha512 = "0".repeat(128);
+        let uppercase = "A1B2C3D4".repeat(8);
+        assert_eq!(uppercase.len(), 64);
+        for bad in [sha256.as_str(), sha512.as_str(), uppercase.as_str()] {
+            assert!(
+                validate_model_id(bad).is_err(),
+                "expected bare digest '{bad}' to be rejected as a model_id"
+            );
+        }
+
+        let owner_qualified = format!("owner/{sha256}");
+        assert_eq!(
+            validate_model_id(&owner_qualified).unwrap(),
+            owner_qualified,
+            "an owner-qualified 64-hex name is still a valid model id"
+        );
+        assert_eq!(validate_model_id("model-name").unwrap(), "model-name");
+
+        let not_hex = format!("{}z", "a".repeat(63));
+        assert_eq!(not_hex.len(), 64);
+        assert!(
+            validate_model_id(&not_hex).is_ok(),
+            "a 64-character name that is not hex is not digest-shaped"
+        );
     }
 
     #[test]

@@ -1153,9 +1153,11 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
 name = "isidore-cli"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
+ "base64 0.22.1",
  "clap",
+ "fips203",
  "hex",
  "isidore-crypto",
  "isidore-net",
@@ -1175,7 +1177,7 @@ dependencies = [
 
 [[package]]
 name = "isidore-crypto"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -1201,7 +1203,7 @@ dependencies = [
 
 [[package]]
 name = "isidore-net"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -1225,7 +1227,7 @@ dependencies = [
 
 [[package]]
 name = "isidore-payments"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1246,7 +1248,7 @@ dependencies = [
 
 [[package]]
 name = "isidore-policy"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -1261,7 +1263,7 @@ dependencies = [
 
 [[package]]
 name = "isidore-scanner"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "regex",
  "serde",
@@ -1273,7 +1275,7 @@ dependencies = [
 
 [[package]]
 name = "isidore-server"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1305,7 +1307,7 @@ dependencies = [
 
 [[package]]
 name = "isidore-store"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "blake2",
  "blake3",

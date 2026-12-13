@@ -62,8 +62,10 @@ fn db_error(error: rusqlite::Error) -> AttestationError {
 }
 
 fn configure_ledger_connection(conn: &Connection) -> Result<(), AttestationError> {
-    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
-        .map_err(db_error)?;
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout = 5000;",
+    )
+    .map_err(db_error)?;
     conn.execute_batch(LEDGER_SCHEMA).map_err(db_error)?;
     Ok(())
 }

@@ -1,0 +1,134 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:isidore:schema:payment-proof:v1",
+  "title": "Isidore Crypto Payment Proof",
+  "description": "Wire form of CryptoPaymentProof as produced by CryptoPaymentProof::to_value in crates/isidore-payments/src/invoice.rs. The proof settles exactly one invoice either with a mined on-chain EVM transaction or with a signed off-chain micropayment voucher.",
+  "$comment": "The payer signature on a signed_voucher proof covers the signable subset: invoice_id, method, chain_id, asset, amount_atomic, recipient_address, tx_hash, voucher_id, payer_public_key, and sig_alg when it is not ed25519. It does NOT cover signature. On-chain proofs carry no payer signature. The replay key is 'tx:<chain_id>:<tx_hash>' for onchain_tx and 'voucher:<voucher_id>' for signed_voucher and MUST be redeemed atomically exactly once.",
+  "type": "object",
+  "required": [
+    "invoice_id",
+    "method",
+    "chain_id",
+    "asset",
+    "amount_atomic",
+    "recipient_address",
+    "tx_hash",
+    "voucher_id",
+    "payer_public_key",
+    "signature"
+  ],
+  "properties": {
+    "invoice_id": {
+      "type": "string",
+      "pattern": "^inv_[0-9a-f]{24}$",
+      "description": "The invoice this proof settles. MUST equal the invoice under verification."
+    },
+    "method": {
+      "type": "string",
+      "enum": ["onchain_tx", "signed_voucher"]
+    },
+    "chain_id": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18446744073709551615,
+      "description": "EVM chain id. MUST equal the invoice chain id."
+    },
+    "asset": {
+      "type": "string",
+      "enum": ["ETH", "USDC"]
+    },
+    "amount_atomic": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18446744073709551615,
+      "description": "Amount paid in atomic units. A voucher MUST NOT underpay the invoice."
+    },
+    "recipient_address": {
+      "type": "string",
+      "pattern": "^0x[0-9a-fA-F]{40}$",
+      "description": "Provider EVM address that was paid. Compared case-insensitively against the invoice recipient."
+    },
+    "tx_hash": {
+      "type": "string",
+      "pattern": "^$|^0x[0-9a-f]{64}$",
+      "description": "Normalized lowercase mined transaction hash for onchain_tx, otherwise empty."
+    },
+    "voucher_id": {
+      "type": "string",
+      "pattern": "^$|^vch_[0-9a-f]{24}$",
+      "description": "Unique voucher identifier for signed_voucher, otherwise empty."
+    },
+    "payer_public_key": {
+      "type": "string",
+      "pattern": "^$|^[A-Za-z0-9+/]+={0,2}$",
+      "description": "Standard base64 payer channel public key for signed_voucher. A provider accepts it only when it is trusted or explicitly allows any valid key. Empty for onchain_tx."
+    },
+    "sig_alg": {
+      "type": "string",
+      "enum": ["ed25519", "ml-dsa-65", "ed25519+ml-dsa-65"],
+      "default": "ed25519",
+      "description": "Payer signature algorithm. Omitted when equal to ed25519."
+    },
+    "signature": {
+      "type": "string",
+      "pattern": "^$|^[A-Za-z0-9+/]+={0,2}$",
+      "description": "Standard base64 payer signature for signed_voucher. Empty for onchain_tx."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "method": {
+            "const": "onchain_tx"
+          }
+        },
+        "required": ["method"]
+      },
+      "then": {
+        "properties": {
+          "tx_hash": {
+            "pattern": "^0x[0-9a-f]{64}$"
+          },
+          "voucher_id": {
+            "const": ""
+          },
+          "payer_public_key": {
+            "const": ""
+          },
+          "signature": {
+            "const": ""
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "method": {
+            "const": "signed_voucher"
+          }
+        },
+        "required": ["method"]
+      },
+      "then": {
+        "properties": {
+          "tx_hash": {
+            "const": ""
+          },
+          "voucher_id": {
+            "pattern": "^vch_[0-9a-f]{24}$"
+          },
+          "payer_public_key": {
+            "pattern": "^[A-Za-z0-9+/]+={0,2}$",
+            "minLength": 1
+          },
+          "signature": {
+            "pattern": "^[A-Za-z0-9+/]+={0,2}$",
+            "minLength": 1
+          }
+        }
+      }
+    }
+  ]
+}

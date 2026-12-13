@@ -68,80 +68,112 @@ fn err_transport(message: impl Into<String>) -> NetError {
 ///
 /// Allows only `http` and `https`, rejects embedded credentials, query
 /// strings, fragments, cloud metadata hostnames, obfuscated numeric IP
-/// literals, and any IP literal that is forbidden for public peers
-/// (loopback, RFC 1918, CGNAT, ULA, link-local, unspecified, documentation,
-/// multicast, broadcast and IPv4-mapped equivalents thereof). `.onion` v3
+/// literals, `localhost`/`*.localhost` names, and any IP literal that is
+/// forbidden for public peers (loopback, RFC 1918, CGNAT, ULA, link-local,
+/// unspecified, documentation, multicast, broadcast and IPv4-mapped, NAT64,
+/// 6to4, Teredo and IPv4-translated equivalents thereof). `.onion` v3
 /// hostnames are allowed because they are only reachable through the
 /// SOCKS5h connector.
 ///
+/// Rejecting `localhost` matters even though no local resolution happens: a
+/// forwarded `CONNECT localhost:<port>` is resolved by the SOCKS5h proxy, so a
+/// peer-supplied name could otherwise reach the proxy's own loopback.
+///
 /// Returns the normalized URL on success.
 pub fn validate_peer_url(raw: &str) -> Result<String, NetError> {
+    validate_http_target_url(raw, false).map(|url| url.to_string())
+}
+
+/// Validate an arbitrary outbound HTTP(S) target before it is dialed.
+///
+/// This is the shared guard for outbound HTTP(S) endpoints that are not peer
+/// URLs (for example an EVM JSON-RPC endpoint, which may carry a path). It
+/// enforces the same scheme, credential, control-character, query, fragment,
+/// obfuscated-literal and forbidden-address rules as [`validate_peer_url`],
+/// with two differences:
+///
+/// * `localhost`/`*.localhost` names are allowed only when `allow_private` is
+///   set.
+/// * plain IP literals are always checked with [`is_forbidden_ip`] using the
+///   caller's `allow_private` policy. HTTP clients such as `hyper-util` skip
+///   the DNS resolver entirely for literal addresses, so a resolver-based
+///   guard alone never sees them.
+///
+/// Cloud metadata hostnames and addresses are rejected unconditionally, even
+/// when `allow_private` is set.
+pub fn validate_http_target_url(raw: &str, allow_private: bool) -> Result<Url, NetError> {
     let candidate = raw.trim();
     if candidate.is_empty() {
-        return Err(err_ssrf("peer URL is empty"));
+        return Err(err_ssrf("URL is empty"));
     }
     if candidate.chars().any(char::is_control) {
-        return Err(err_ssrf("peer URL contains control characters"));
+        return Err(err_ssrf("URL contains control characters"));
     }
 
     // Inspect the raw authority before `url` normalizes numeric hosts, so
     // decimal/hex/octal forms such as `0x7f.1` cannot slip through.
-    let authority =
-        raw_authority(candidate).ok_or_else(|| err_ssrf("peer URL has no authority"))?;
+    let authority = raw_authority(candidate).ok_or_else(|| err_ssrf("URL has no authority"))?;
     if authority.contains('@') {
-        return Err(err_ssrf("peer URL must not embed credentials"));
+        return Err(err_ssrf("URL must not embed credentials"));
     }
-    let raw_host = raw_authority_host(authority).ok_or_else(|| err_ssrf("peer URL has no host"))?;
+    let raw_host = raw_authority_host(authority).ok_or_else(|| err_ssrf("URL has no host"))?;
 
-    let url = Url::parse(candidate).map_err(|e| err_ssrf(format!("invalid peer URL: {e}")))?;
+    let url = Url::parse(candidate).map_err(|e| err_ssrf(format!("invalid URL: {e}")))?;
 
     let scheme = url.scheme();
     if !matches!(scheme, "http" | "https") {
         return Err(err_ssrf(format!(
-            "peer URL scheme must be http or https, got {scheme}"
+            "URL scheme must be http or https, got {scheme}"
         )));
     }
     if !url.username().is_empty() || url.password().is_some() {
-        return Err(err_ssrf("peer URL must not embed credentials"));
+        return Err(err_ssrf("URL must not embed credentials"));
     }
     if url.query().is_some() {
-        return Err(err_ssrf("peer URL must not contain a query string"));
+        return Err(err_ssrf("URL must not contain a query string"));
     }
     if url.fragment().is_some() {
-        return Err(err_ssrf("peer URL must not contain a fragment"));
+        return Err(err_ssrf("URL must not contain a fragment"));
     }
 
-    let host = url
-        .host_str()
-        .ok_or_else(|| err_ssrf("peer URL has no host"))?;
+    let host = url.host_str().ok_or_else(|| err_ssrf("URL has no host"))?;
     let normalized_host = host.trim_end_matches('.').to_ascii_lowercase();
     if METADATA_HOSTNAMES.contains(&normalized_host.as_str()) {
         return Err(err_ssrf(format!(
-            "peer host is a cloud metadata endpoint: {host}"
+            "host is a cloud metadata endpoint: {host}"
         )));
     }
     if is_obfuscated_numeric_host(raw_host) {
         return Err(err_ssrf(format!(
-            "peer host uses an obfuscated numeric IP literal: {raw_host}"
+            "host uses an obfuscated numeric IP literal: {raw_host}"
         )));
+    }
+    if !allow_private && is_localhost_name(&normalized_host) {
+        return Err(err_ssrf(format!("host is a loopback-only name: {host}")));
     }
 
     match url.host() {
         Some(url::Host::Ipv4(v4)) => {
-            if is_forbidden_ip(IpAddr::V4(v4), false) {
-                return Err(err_ssrf(format!("peer host IP is forbidden: {v4}")));
+            if is_forbidden_ip(IpAddr::V4(v4), allow_private) {
+                return Err(err_ssrf(format!("host IP is forbidden: {v4}")));
             }
         }
         Some(url::Host::Ipv6(v6)) => {
-            if is_forbidden_ip(IpAddr::V6(v6), false) {
-                return Err(err_ssrf(format!("peer host IP is forbidden: {v6}")));
+            if is_forbidden_ip(IpAddr::V6(v6), allow_private) {
+                return Err(err_ssrf(format!("host IP is forbidden: {v6}")));
             }
         }
         Some(url::Host::Domain(_)) => {}
-        None => return Err(err_ssrf("peer URL has no host")),
+        None => return Err(err_ssrf("URL has no host")),
     }
 
-    Ok(url.to_string())
+    Ok(url)
+}
+
+/// Whether a normalized (lowercase, trailing-dot-stripped) host is
+/// `localhost` or a `*.localhost` name.
+fn is_localhost_name(normalized_host: &str) -> bool {
+    normalized_host == "localhost" || normalized_host.ends_with(".localhost")
 }
 
 /// Whether `ip` must be refused as a connection target.
@@ -150,7 +182,8 @@ pub fn validate_peer_url(raw: &str) -> Result<String, NetError> {
 /// benchmarking (`198.18.0.0/15`), documentation, reserved (`240.0.0.0/4`,
 /// which includes broadcast) and cloud metadata addresses are always blocked,
 /// as are IPv4-mapped IPv6 addresses that wrap a forbidden IPv4 address and
-/// IPv4-compatible (`::/96`), NAT64 (`64:ff9b::/96`), 6to4 (`2002::/16`),
+/// IPv4-compatible (`::/96`), NAT64 (`64:ff9b::/96`), Local-Use NAT64
+/// (`64:ff9b:1::/48`), IPv4-translated (`::ffff:0:0:0/96`), 6to4 (`2002::/16`),
 /// Teredo (`2001::/32`) and IPv6 site-local (`fec0::/10`) addresses. Loopback,
 /// RFC 1918, CGNAT and IPv6 ULA ranges are additionally blocked unless
 /// `allow_private` is set.
@@ -201,6 +234,10 @@ fn is_forbidden_v6(ip: Ipv6Addr, allow_private: bool) -> bool {
     // handled by the unspecified/loopback checks below).
     let ipv4_compatible = segments[..6] == [0u16; 6] && !ip.is_unspecified() && !ip.is_loopback();
     let nat64 = segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2..6] == [0u16; 4];
+    // RFC 8215 Local-Use NAT64 `64:ff9b:1::/48`.
+    let local_use_nat64 = segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001;
+    // RFC 2765 IPv4-translated `::ffff:0:a.b.c.d/96`.
+    let ipv4_translated = segments[..4] == [0u16; 4] && segments[4] == 0xffff && segments[5] == 0;
     let six_to_four = segments[0] == 0x2002;
     let teredo = segments[0] == 0x2001 && segments[1] == 0;
     let site_local = (segments[0] & 0xffc0) == 0xfec0;
@@ -210,6 +247,8 @@ fn is_forbidden_v6(ip: Ipv6Addr, allow_private: bool) -> bool {
         || documentation
         || ipv4_compatible
         || nat64
+        || local_use_nat64
+        || ipv4_translated
         || six_to_four
         || teredo
         || site_local
@@ -492,8 +531,85 @@ mod tests {
             "http://[::1]/",
             "http://[::ffff:127.0.0.1]/",
             "http://[::ffff:169.254.169.254]/",
+            "http://[64:ff9b:1::1]/",
+            "http://[::ffff:0:7f00:1]/",
         ] {
             assert!(validate_peer_url(url).is_err(), "{url} should be rejected");
+        }
+    }
+
+    #[test]
+    fn rejects_localhost_names_in_peer_urls() {
+        for url in [
+            "http://localhost/",
+            "http://localhost:8080/health",
+            "http://LOCALHOST./",
+            "http://api.localhost/",
+            "https://peer.localhost./path",
+            "http://foo.bar.localhost:7744/",
+        ] {
+            assert!(validate_peer_url(url).is_err(), "{url} should be rejected");
+        }
+    }
+
+    #[test]
+    fn validate_http_target_url_allows_paths_and_policy_scoped_private_targets() {
+        assert_eq!(
+            validate_http_target_url("https://rpc.example.com/v3/API_KEY", false)
+                .expect("public RPC with path")
+                .as_str(),
+            "https://rpc.example.com/v3/API_KEY"
+        );
+        assert!(validate_http_target_url("http://127.0.0.1:8545", true).is_ok());
+        assert!(validate_http_target_url("http://localhost:8545", true).is_ok());
+        assert!(validate_http_target_url("http://[::1]:8545", true).is_ok());
+        assert!(validate_http_target_url("http://10.1.2.3:8545", true).is_ok());
+
+        assert!(validate_http_target_url("http://127.0.0.1:8545", false).is_err());
+        assert!(validate_http_target_url("http://localhost:8545", false).is_err());
+        assert!(validate_http_target_url("http://api.localhost/", false).is_err());
+        assert!(validate_http_target_url("http://192.168.1.10:8545", false).is_err());
+        assert!(validate_http_target_url("http://[::1]:8545", false).is_err());
+    }
+
+    #[test]
+    fn validate_http_target_url_rejects_metadata_even_with_private_allowed() {
+        for url in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://169.254.170.2/v2/credentials",
+            "http://[fd00:ec2::254]/",
+            "http://[fe80::1]/",
+            "http://[::ffff:169.254.169.254]/",
+            "http://100.100.100.200/latest/meta-data/",
+            "http://metadata.google.internal/",
+            "http://metadata.goog./",
+            "http://[64:ff9b:1::a9fe:a9fe]/",
+        ] {
+            assert!(
+                validate_http_target_url(url, true).is_err(),
+                "{url} must be rejected even when private networking is allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_http_target_url_rejects_bad_shapes() {
+        for url in [
+            "",
+            "ftp://rpc.example.com",
+            "file:///tmp/rpc.sock",
+            "http://user:pass@rpc.example.com",
+            "http://@rpc.example.com",
+            "http://rpc.example.com/?key=1",
+            "http://rpc.example.com/#frag",
+            "http://rpc.example.com/\u{7f}",
+            "http://2130706433/",
+            "http://0x7f.0.0.1/",
+        ] {
+            assert!(
+                validate_http_target_url(url, true).is_err(),
+                "{url} should be rejected"
+            );
         }
     }
 
@@ -528,6 +644,11 @@ mod tests {
             ("2001:0:53aa:64c::1", true, true),
             ("64:ff9b::1.2.3.4", true, true),
             ("64:ff9b::c0a8:101", false, true),
+            ("64:ff9b:1::1", false, true),
+            ("64:ff9b:1::1", true, true),
+            ("64:ff9b:1:a9fe:a9fe::1", true, true),
+            ("::ffff:0:8.8.8.8", false, true),
+            ("::ffff:0:8.8.8.8", true, true),
             ("::2", false, true),
             ("::2", true, true),
             ("::ffff:0.0.0.1", true, true),

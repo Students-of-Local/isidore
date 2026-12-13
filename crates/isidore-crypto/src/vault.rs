@@ -13,7 +13,7 @@
 //! binding of `isidore:vault:v3:<kind>:<record_id>`, written atomically.
 
 use std::fmt;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use aes_gcm::{
@@ -35,6 +35,15 @@ const RECORDS_DIR_NAME: &str = "records";
 
 const META_SCHEMA_VERSION: u32 = 3;
 const RECORD_SCHEMA_VERSION: u32 = 3;
+
+/// Hard caps enforced from metadata before any vault file is buffered in RAM.
+const MAX_META_FILE_BYTES: u64 = 64 * 1024;
+const MAX_VAULT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Bounded wait for a concurrent first opener that has created
+/// `vault_meta.json` but has not finished writing it yet.
+const META_RACE_RETRIES: u32 = 200;
+const META_RACE_RETRY_DELAY_MS: u64 = 5;
 
 const KEY_LEN: usize = 32;
 const SALT_LEN: usize = 16;
@@ -155,69 +164,121 @@ impl EncryptedVault {
     ) -> Result<Self, CryptoError> {
         let root = root.as_ref().to_path_buf();
         let records_dir = ensure_vault_dirs(&root)?;
-
         let meta_path = root.join(META_FILE_NAME);
-        if meta_path.is_file() {
-            let meta = read_meta(&meta_path)?;
-            if meta.version != META_SCHEMA_VERSION {
-                return Err(CryptoError::Vault(format!(
-                    "unsupported vault metadata version {}",
-                    meta.version
-                )));
+
+        match std::fs::symlink_metadata(&meta_path) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    return Err(CryptoError::Vault(format!(
+                        "vault metadata rejected: {meta_path:?} is a symlink"
+                    )));
+                }
+                if !metadata.file_type().is_file() {
+                    return Err(CryptoError::Vault(format!(
+                        "vault metadata rejected: {meta_path:?} is not a regular file"
+                    )));
+                }
+                let meta = read_meta_settled(&meta_path)?;
+                Self::unlock(root, records_dir, meta, passphrase)
             }
-            if meta.kdf.algorithm != "argon2id" {
-                return Err(CryptoError::Vault(format!(
-                    "unsupported vault KDF '{}'",
-                    meta.kdf.algorithm
-                )));
-            }
-            let salt = b64_decode("kdf.salt_b64", &meta.kdf.salt_b64)?;
-            if salt.len() != SALT_LEN {
-                return Err(CryptoError::Vault(
-                    "vault metadata salt has the wrong length".to_string(),
-                ));
-            }
-            validate_kdf_params(meta.kdf.m_cost, meta.kdf.t_cost, meta.kdf.p_cost)?;
-            let key = derive_key(
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::create_vault_meta(
+                root,
+                records_dir,
+                &meta_path,
                 passphrase,
-                &salt,
-                meta.kdf.m_cost,
-                meta.kdf.t_cost,
-                meta.kdf.p_cost,
-            )?;
-            verify_keycheck(&key, &meta)?;
-            Ok(Self {
-                root,
-                records_dir,
-                master_key: key,
-            })
-        } else {
-            validate_kdf_params(m_cost, t_cost, p_cost)?;
-            let salt = random_bytes::<SALT_LEN>();
-            let key = derive_key(passphrase, &salt, m_cost, t_cost, p_cost)?;
-            let (nonce, tag) = make_keycheck(&key, m_cost, t_cost, p_cost)?;
-            let meta = VaultMeta {
-                version: META_SCHEMA_VERSION,
-                kdf: KdfMeta {
-                    algorithm: "argon2id".to_string(),
-                    salt_b64: STANDARD.encode(salt),
-                    m_cost,
-                    t_cost,
-                    p_cost,
-                },
-                key_check_nonce_b64: STANDARD.encode(nonce),
-                key_check_tag_b64: STANDARD.encode(tag),
-            };
-            let json = serde_json::to_vec_pretty(&meta).map_err(|e| {
-                CryptoError::Vault(format!("failed to serialize vault metadata: {e}"))
-            })?;
-            atomic_write(&meta_path, &json)?;
-            Ok(Self {
-                root,
-                records_dir,
-                master_key: key,
-            })
+                m_cost,
+                t_cost,
+                p_cost,
+            ),
+            Err(error) => Err(CryptoError::Vault(format!(
+                "failed to inspect vault metadata {meta_path:?}: {error}"
+            ))),
         }
+    }
+
+    fn create_vault_meta(
+        root: PathBuf,
+        records_dir: PathBuf,
+        meta_path: &Path,
+        passphrase: &[u8],
+        m_cost: u32,
+        t_cost: u32,
+        p_cost: u32,
+    ) -> Result<Self, CryptoError> {
+        validate_kdf_params(m_cost, t_cost, p_cost)?;
+        let salt = random_bytes::<SALT_LEN>();
+        let key = derive_key(passphrase, &salt, m_cost, t_cost, p_cost)?;
+        let (nonce, tag) = make_keycheck(&key, m_cost, t_cost, p_cost)?;
+        let meta = VaultMeta {
+            version: META_SCHEMA_VERSION,
+            kdf: KdfMeta {
+                algorithm: "argon2id".to_string(),
+                salt_b64: STANDARD.encode(salt),
+                m_cost,
+                t_cost,
+                p_cost,
+            },
+            key_check_nonce_b64: STANDARD.encode(nonce),
+            key_check_tag_b64: STANDARD.encode(tag),
+        };
+        let json = serde_json::to_vec_pretty(&meta)
+            .map_err(|e| CryptoError::Vault(format!("failed to serialize vault metadata: {e}")))?;
+        match create_new_meta(meta_path, &json) {
+            Ok(()) => Ok(Self {
+                root,
+                records_dir,
+                master_key: key,
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Another opener won the race. Adopt the salt it wrote and run
+                // the normal reopen key-check instead of replacing its metadata.
+                let meta = read_meta_settled(meta_path)?;
+                Self::unlock(root, records_dir, meta, passphrase)
+            }
+            Err(error) => Err(CryptoError::Vault(format!(
+                "failed to create vault metadata {meta_path:?}: {error}"
+            ))),
+        }
+    }
+
+    fn unlock(
+        root: PathBuf,
+        records_dir: PathBuf,
+        meta: VaultMeta,
+        passphrase: &[u8],
+    ) -> Result<Self, CryptoError> {
+        if meta.version != META_SCHEMA_VERSION {
+            return Err(CryptoError::Vault(format!(
+                "unsupported vault metadata version {}",
+                meta.version
+            )));
+        }
+        if meta.kdf.algorithm != "argon2id" {
+            return Err(CryptoError::Vault(format!(
+                "unsupported vault KDF '{}'",
+                meta.kdf.algorithm
+            )));
+        }
+        let salt = b64_decode("kdf.salt_b64", &meta.kdf.salt_b64)?;
+        if salt.len() != SALT_LEN {
+            return Err(CryptoError::Vault(
+                "vault metadata salt has the wrong length".to_string(),
+            ));
+        }
+        validate_kdf_params(meta.kdf.m_cost, meta.kdf.t_cost, meta.kdf.p_cost)?;
+        let key = derive_key(
+            passphrase,
+            &salt,
+            meta.kdf.m_cost,
+            meta.kdf.t_cost,
+            meta.kdf.p_cost,
+        )?;
+        verify_keycheck(&key, &meta)?;
+        Ok(Self {
+            root,
+            records_dir,
+            master_key: key,
+        })
     }
 
     /// Open (or create) a vault backed by an externally supplied 32-byte key
@@ -289,7 +350,7 @@ impl EncryptedVault {
     pub fn get_record(&self, record_id: &str) -> Result<(String, Vec<u8>), CryptoError> {
         validate_record_id(record_id)?;
         let path = self.record_path(record_id);
-        let raw = match std::fs::read(&path) {
+        let raw = match read_capped_file(&path, MAX_VAULT_FILE_BYTES, "vault record") {
             Ok(raw) => raw,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Err(CryptoError::Vault(format!(
@@ -534,36 +595,139 @@ fn validate_kdf_params(m_cost: u32, t_cost: u32, p_cost: u32) -> Result<(), Cryp
 }
 
 fn ensure_vault_dirs(root: &Path) -> Result<PathBuf, CryptoError> {
-    create_dir(root)?;
+    create_private_dir(root)?;
     let records_dir = root.join(RECORDS_DIR_NAME);
-    create_dir(&records_dir)?;
+    create_private_dir(&records_dir)?;
     Ok(records_dir)
 }
 
-fn create_dir(dir: &Path) -> Result<(), CryptoError> {
-    std::fs::create_dir_all(dir).map_err(|e| {
-        CryptoError::Vault(format!("failed to create vault directory {dir:?}: {e}"))
-    })?;
-    restrict_dir_permissions(dir)
+/// Create a vault directory owner-only from the start (no chmod window).
+fn create_private_dir(dir: &Path) -> Result<(), CryptoError> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(dir)
+        .map_err(|e| CryptoError::Vault(format!("failed to create vault directory {dir:?}: {e}")))
 }
 
-#[cfg(unix)]
-fn restrict_dir_permissions(path: &Path) -> Result<(), CryptoError> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-        .map_err(|e| CryptoError::Vault(format!("failed to restrict permissions on {path:?}: {e}")))
+/// Read metadata that a concurrent first opener may still be writing.
+///
+/// Reads that already failed on a hard boundary (symlink, wrong file type, or
+/// the size cap) are returned at once; only a missing or not-yet-complete file
+/// is retried for a bounded time.
+fn read_meta_settled(path: &Path) -> Result<VaultMeta, CryptoError> {
+    let mut last_error = None;
+    for _ in 0..META_RACE_RETRIES {
+        match read_capped_file(path, MAX_META_FILE_BYTES, "vault metadata") {
+            Ok(raw) => match serde_json::from_slice(&raw) {
+                Ok(meta) => return Ok(meta),
+                Err(error) => {
+                    last_error = Some(CryptoError::Vault(format!(
+                        "vault metadata is corrupt: {error}"
+                    )));
+                }
+            },
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::InvalidData
+                        | std::io::ErrorKind::InvalidInput
+                        | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                return Err(CryptoError::Vault(format!(
+                    "failed to read vault metadata: {error}"
+                )));
+            }
+            Err(error) => {
+                last_error = Some(CryptoError::Vault(format!(
+                    "failed to read vault metadata: {error}"
+                )));
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(META_RACE_RETRY_DELAY_MS));
+    }
+    Err(last_error.unwrap_or_else(|| {
+        CryptoError::Vault("vault metadata vanished during concurrent creation".to_string())
+    }))
 }
 
-#[cfg(not(unix))]
-fn restrict_dir_permissions(_path: &Path) -> Result<(), CryptoError> {
+/// Create `vault_meta.json` exclusively so concurrent first opens cannot
+/// overwrite each other's salt. Returns `AlreadyExists` to the loser.
+fn create_new_meta(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    if let Err(error) = file.write_all(data).and_then(|()| file.sync_data()) {
+        drop(file);
+        drop(std::fs::remove_file(path));
+        return Err(error);
+    }
     Ok(())
 }
 
-fn read_meta(path: &Path) -> Result<VaultMeta, CryptoError> {
-    let raw = std::fs::read(path)
-        .map_err(|e| CryptoError::Vault(format!("failed to read vault metadata: {e}")))?;
-    serde_json::from_slice(&raw)
-        .map_err(|e| CryptoError::Vault(format!("vault metadata is corrupt: {e}")))
+/// Read a regular vault file after rejecting symlinks and enforcing a hard
+/// size cap, then read through a bounded handle in case it grows mid-read.
+fn read_capped_file(path: &Path, max_bytes: u64, what: &str) -> std::io::Result<Vec<u8>> {
+    let pre = std::fs::symlink_metadata(path)?;
+    if pre.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{what} rejected: '{}' is a symlink", path.display()),
+        ));
+    }
+    if !pre.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "{what} rejected: '{}' is not a regular file",
+                path.display()
+            ),
+        ));
+    }
+    if pre.len() > max_bytes {
+        return Err(file_too_large(what, path, max_bytes));
+    }
+    let file = std::fs::File::open(path)?;
+    let opened = file.metadata()?;
+    if !opened.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "{what} rejected: '{}' is not a regular file",
+                path.display()
+            ),
+        ));
+    }
+    if opened.len() > max_bytes {
+        return Err(file_too_large(what, path, max_bytes));
+    }
+    let mut raw = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut raw)?;
+    if raw.len() as u64 > max_bytes {
+        return Err(file_too_large(what, path, max_bytes));
+    }
+    Ok(raw)
+}
+
+fn file_too_large(what: &str, path: &Path, max_bytes: u64) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!(
+            "{what} rejected: '{}' exceeds the {max_bytes}-byte cap",
+            path.display()
+        ),
+    )
 }
 
 fn b64_decode(field: &str, value: &str) -> Result<Vec<u8>, CryptoError> {
@@ -973,18 +1137,153 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let vault = open_fast(dir.path(), b"pw");
+        let root = dir.path().join("vault");
+        let vault = open_fast(&root, b"pw");
         let rid = vault.put_record("trace", b"x", None).expect("put");
-        assert_eq!(mode(dir.path()), 0o700);
-        assert_eq!(mode(&dir.path().join(RECORDS_DIR_NAME)), 0o700);
-        assert_eq!(mode(&dir.path().join(META_FILE_NAME)), 0o600);
+        assert_eq!(mode(&root), 0o700);
+        assert_eq!(mode(&root.join(RECORDS_DIR_NAME)), 0o700);
+        assert_eq!(mode(&root.join(META_FILE_NAME)), 0o600);
         assert_eq!(
-            mode(
-                &dir.path()
-                    .join(RECORDS_DIR_NAME)
-                    .join(format!("{rid}.enc.json"))
-            ),
+            mode(&root.join(RECORDS_DIR_NAME).join(format!("{rid}.enc.json"))),
             0o600
         );
+    }
+
+    #[test]
+    fn initial_meta_creation_never_clobbers_an_existing_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let meta_path = dir.path().join(META_FILE_NAME);
+        create_new_meta(&meta_path, b"{\"winner\":true}").expect("first metadata create");
+        let error = create_new_meta(&meta_path, b"{\"loser\":true}")
+            .expect_err("second create must not clobber the winner");
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            fs::read(&meta_path).expect("metadata read"),
+            b"{\"winner\":true}"
+        );
+    }
+
+    #[test]
+    fn concurrent_first_open_never_clobbers_metadata() {
+        use std::sync::{Arc, Barrier};
+
+        fn concurrent_opens(root: &Path, passphrase: &'static [u8]) -> Vec<Vec<u8>> {
+            let threads = 8usize;
+            let barrier = Arc::new(Barrier::new(threads));
+            let handles: Vec<_> = (0..threads)
+                .map(|_| {
+                    let root = root.to_path_buf();
+                    let barrier = Arc::clone(&barrier);
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        EncryptedVault::open_with_passphrase_params(
+                            &root, passphrase, FAST_M, FAST_T, FAST_P,
+                        )
+                        .expect("concurrent open")
+                        .master_key
+                        .to_vec()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("join"))
+                .collect()
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("vault");
+        let keys = concurrent_opens(&root, b"shared passphrase");
+        let reference = keys.first().expect("at least one key").clone();
+        assert!(
+            keys.iter().all(|key| key == &reference),
+            "every concurrent first opener must derive the winning vault key"
+        );
+
+        let meta_path = root.join(META_FILE_NAME);
+        let meta_after_create = fs::read(&meta_path).expect("metadata read");
+        let vault = open_fast(&root, b"shared passphrase");
+        assert_eq!(vault.master_key.to_vec(), reference);
+        assert_eq!(
+            fs::read(&meta_path).expect("metadata read"),
+            meta_after_create,
+            "reopening must not rewrite the winning metadata"
+        );
+        let rid = vault.put_record("message", b"raced", None).expect("put");
+        assert_eq!(vault.get_record(&rid).expect("get").1, b"raced");
+
+        let keys = concurrent_opens(&root, b"shared passphrase");
+        assert!(
+            keys.iter().all(|key| key == &reference),
+            "concurrent reopeners must keep using the winning vault key"
+        );
+        assert_eq!(
+            fs::read(&meta_path).expect("metadata read"),
+            meta_after_create,
+            "a reopen wave must not rewrite vault metadata"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_vault_files_are_rejected() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vault = open_fast(dir.path(), b"pw");
+        vault
+            .put_record("trace", b"secret", Some("rec-link"))
+            .expect("put");
+
+        let record_path = dir.path().join(RECORDS_DIR_NAME).join("rec-link.enc.json");
+        let moved_record = dir.path().join("moved-record.json");
+        fs::rename(&record_path, &moved_record).expect("move record");
+        symlink(&moved_record, &record_path).expect("link record");
+        let error = vault
+            .get_record("rec-link")
+            .expect_err("a symlinked record must be rejected");
+        assert!(matches!(error, CryptoError::Vault(_)));
+        assert!(format!("{error}").contains("symlink"));
+
+        let meta_path = dir.path().join(META_FILE_NAME);
+        let moved_meta = dir.path().join("moved-meta.json");
+        fs::rename(&meta_path, &moved_meta).expect("move metadata");
+        symlink(&moved_meta, &meta_path).expect("link metadata");
+        let error =
+            EncryptedVault::open_with_passphrase_params(dir.path(), b"pw", FAST_M, FAST_T, FAST_P)
+                .expect_err("symlinked metadata must be rejected");
+        assert!(matches!(error, CryptoError::Vault(_)));
+        assert!(format!("{error}").contains("symlink"));
+    }
+
+    #[test]
+    fn oversized_vault_files_are_rejected_before_reading() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vault = open_fast(dir.path(), b"pw");
+        vault
+            .put_record("trace", b"x", Some("rec-big"))
+            .expect("put");
+
+        let record_path = dir.path().join(RECORDS_DIR_NAME).join("rec-big.enc.json");
+        let record_file = fs::File::create(&record_path).expect("create record");
+        record_file
+            .set_len(MAX_VAULT_FILE_BYTES + 1)
+            .expect("grow record");
+        drop(record_file);
+        let error = vault
+            .get_record("rec-big")
+            .expect_err("an oversized record must be rejected");
+        assert!(format!("{error}").contains("exceeds"), "error: {error}");
+
+        let meta_path = dir.path().join(META_FILE_NAME);
+        let meta_file = fs::File::create(&meta_path).expect("create metadata");
+        meta_file
+            .set_len(MAX_META_FILE_BYTES + 1)
+            .expect("grow metadata");
+        drop(meta_file);
+        let error =
+            EncryptedVault::open_with_passphrase_params(dir.path(), b"pw", FAST_M, FAST_T, FAST_P)
+                .expect_err("oversized metadata must be rejected");
+        assert!(format!("{error}").contains("exceeds"), "error: {error}");
     }
 }
