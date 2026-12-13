@@ -3,6 +3,14 @@ name = "isidore-payments"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme = "../../README.md"
+description = "Invoice-bound HTTP 402 EVM payments for inference: signed quotes, EIP-681 URIs, replay-proof vouchers, and chain-pinned verification."
+keywords = ["payments", "evm", "http-402", "usdc", "micropayments"]
+categories = ["finance", "cryptography", "web-programming"]
 
 [lints]
 workspace = true

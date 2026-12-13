@@ -16,6 +16,8 @@ version = "3.1.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/Students-of-Local/isidore"
+homepage = "https://github.com/Students-of-Local/isidore"
+documentation = "https://github.com/Students-of-Local/isidore/blob/main/spec/ISIDORE-SPEC-v1.md"
 rust-version = "1.82"
 
 [workspace.lints.rust]

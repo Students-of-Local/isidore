@@ -3,6 +3,14 @@ name = "isidore-crypto"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme = "../../README.md"
+description = "Post-quantum cryptography for AI model distribution: Ed25519, ML-DSA-65, X-Wing hybrid KEM, Merkle hashing, and encrypted vaults."
+keywords = ["post-quantum", "cryptography", "ml-kem", "ml-dsa", "xwing"]
+categories = ["cryptography", "authentication"]
 
 [lints]
 workspace = true

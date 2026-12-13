@@ -161,6 +161,12 @@ Isidore is designed as an open, language-neutral standard so independent teams c
 - [Conformance & Certification Guide](spec/CONFORMANCE.md): Three-level certification matrix and mandatory negative/fail-closed test suite for independent implementations.
 - [Machine-Readable JSON Schemas (Draft 2020-12)](spec/schemas/): Formal schemas for manifests, policy rulepacks, zero-PII attestation tokens, signed KEM advertisements, HTTP 402 invoices, payment proofs, and signed peer announcements.
 - [Cross-Language Conformance Vectors](spec/conformance_v1.json): Byte-for-byte test vectors enforced in CI.
+- [Open Standard v3.1 Conformance Vectors](spec/conformance_v3.json): Signed invoices, KEM advertisements, peer announcements, and mandatory negative vectors enforced in CI.
+
+```sh
+./target/release/isid conformance
+./target/release/isid conformance --kind manifest --verify-file ./manifest.json
+```
 
 ## Documentation
 

@@ -3,6 +3,14 @@ name = "isidore-store"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme = "../../README.md"
+description = "Content-addressed, Merkle-verified model store with chunked BLAKE3 deduplication, signed manifests, and safe artifact assembly."
+keywords = ["model-store", "merkle", "content-addressed", "blake3", "ai"]
+categories = ["filesystem", "database"]
 
 [lints]
 workspace = true

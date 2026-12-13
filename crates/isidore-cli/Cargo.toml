@@ -3,6 +3,14 @@ name = "isidore-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme = "../../README.md"
+description = "Command-line interface for the Isidore post-quantum AI model registry, peer swarm, and paid inference network."
+keywords = ["cli", "ai", "model-registry", "p2p", "inference"]
+categories = ["command-line-utilities"]
 
 [lints]
 workspace = true
