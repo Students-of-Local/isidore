@@ -1,0 +1,84 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/isidore-crypto",
+    "crates/isidore-scanner",
+    "crates/isidore-policy",
+    "crates/isidore-store",
+    "crates/isidore-payments",
+    "crates/isidore-net",
+    "crates/isidore-server",
+    "crates/isidore-cli",
+]
+
+[workspace.package]
+version = "3.0.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/Students-of-Local/isidore"
+rust-version = "1.82"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+
+[workspace.dependencies]
+isidore-crypto = { path = "crates/isidore-crypto" }
+isidore-scanner = { path = "crates/isidore-scanner" }
+isidore-policy = { path = "crates/isidore-policy" }
+isidore-store = { path = "crates/isidore-store" }
+isidore-payments = { path = "crates/isidore-payments" }
+isidore-net = { path = "crates/isidore-net" }
+isidore-server = { path = "crates/isidore-server" }
+
+aes-gcm = "0.10"
+argon2 = "0.5"
+axum = "0.8"
+base64 = "0.22"
+blake2 = "0.10"
+blake3 = { version = "1.5", features = ["rayon"] }
+bytes = "1.8"
+clap = { version = "4.5", features = ["derive"] }
+ed25519-dalek = { version = "2.1", features = ["rand_core", "zeroize"] }
+fips203 = "0.4"
+fips204 = "0.4"
+futures-util = "0.3"
+hex = "0.4"
+hkdf = "0.12"
+http-body-util = "0.1"
+hyper = { version = "1.5", features = ["full"] }
+hyper-util = { version = "0.1", features = ["full"] }
+lru = "0.12"
+rand = "0.8"
+rayon = "1.10"
+rcgen = "0.13"
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks", "http2", "stream"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "prefer-post-quantum"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+sha3 = "0.10"
+subtle = "2.6"
+tempfile = "3.14"
+thiserror = "2.0"
+tokio = { version = "1.40", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+tower = { version = "0.5", features = ["limit", "timeout"] }
+tower-http = { version = "0.6", features = ["limit", "timeout", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2.5"
+webpki-roots = "1.0"
+x25519-dalek = { version = "2.0", features = ["static_secrets", "zeroize"] }
+zeroize = { version = "1.8", features = ["derive"] }
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
