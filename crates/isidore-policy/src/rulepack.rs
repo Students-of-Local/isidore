@@ -238,6 +238,13 @@ pub fn compose_policies(policies: &[PolicyRulepack]) -> Result<PolicyRulepack, P
     } else {
         BTreeSet::new()
     };
+    // An empty allowlist means "allowlist disabled" downstream, so a non-empty
+    // intersection that collapses to nothing must be rejected, never emitted.
+    if !non_empty_allowed.is_empty() && allowed_ext.is_empty() {
+        return Err(PolicyError::Invalid(
+            "Composed policies have no mutually allowed weight extensions.".into(),
+        ));
+    }
 
     let min_params = policies
         .iter()
@@ -307,8 +314,14 @@ pub fn evaluate_metadata(
     }
 
     let mut triggers: Vec<String> = Vec::new();
-    let origin = meta.origin_country.trim().to_ascii_uppercase();
-    if origin.is_empty() || origin == "UNKNOWN" || origin == "UNSPECIFIED" {
+    let origin_raw = meta.origin_country.trim();
+    let origin = origin_raw.to_ascii_uppercase();
+    // Only an exact ISO-3166-style two-letter ASCII code is a usable origin.
+    // Anything else (empty, "China", "N/A", dotless-i homoglyphs, long text) is
+    // unknown metadata and must fail closed instead of bypassing coverage.
+    let origin_is_country_code =
+        origin_raw.len() == 2 && origin_raw.bytes().all(|b| b.is_ascii_alphabetic());
+    if !origin_is_country_code || origin == "UNKNOWN" || origin == "UNSPECIFIED" {
         if policy.fail_closed_on_missing_metadata {
             triggers
                 .push("Missing origin_country triggers fail-closed covered classification.".into());
@@ -332,10 +345,10 @@ pub fn evaluate_metadata(
                 );
             }
         }
-        Some(params) if !params.is_finite() => {
+        Some(params) if !params.is_finite() || params <= 0.0 => {
             if policy.fail_closed_on_missing_metadata {
                 triggers.push(
-                    "Non-finite parameters_billions triggers fail-closed covered classification."
+                    "Invalid (non-positive or non-finite) parameters_billions triggers fail-closed covered classification."
                         .into(),
                 );
             }
@@ -349,27 +362,42 @@ pub fn evaluate_metadata(
         _ => {}
     }
 
-    if let Some(flops) = meta.training_flops_exponent {
-        if !flops.is_finite() {
+    match meta.training_flops_exponent {
+        None => {
             if policy.fail_closed_on_missing_metadata {
                 triggers.push(
-                    "Non-finite training_flops_exponent triggers fail-closed covered classification."
+                    "Missing training_flops_exponent triggers fail-closed covered classification."
                         .into(),
                 );
             }
-        } else if flops >= policy.frontier_thresholds.min_training_flops_exponent {
+        }
+        Some(flops) if !flops.is_finite() || flops <= 0.0 => {
+            if policy.fail_closed_on_missing_metadata {
+                triggers.push(
+                    "Invalid (non-positive or non-finite) training_flops_exponent triggers fail-closed covered classification."
+                        .into(),
+                );
+            }
+        }
+        Some(flops) if flops >= policy.frontier_thresholds.min_training_flops_exponent => {
             triggers.push(format!(
                 "Training compute (10^{flops} FLOPs) meets or exceeds threshold (10^{}).",
                 policy.frontier_thresholds.min_training_flops_exponent
             ));
         }
+        _ => {}
     }
 
     let matched_cats: Vec<String> = meta
         .categories
         .iter()
         .map(|c| c.trim().to_ascii_lowercase())
-        .filter(|c| policy.covered_categories.contains(c))
+        .filter(|cat| {
+            policy
+                .covered_categories
+                .iter()
+                .any(|covered| covered.eq_ignore_ascii_case(cat))
+        })
         .collect();
     if !matched_cats.is_empty() {
         triggers.push(format!(
@@ -723,6 +751,129 @@ mod tests {
         let decision = evaluate_metadata(&meta, &policy, TransferAction::Download, &[]);
         assert_eq!(decision.tier, ComplianceTier::Covered);
         assert!(decision.attestation_required);
+    }
+
+    #[test]
+    fn malformed_origin_country_fails_closed() {
+        let policy = load_builtin_policy(DEFAULT_POLICY_NAME).unwrap();
+        for origin in [
+            "China",
+            "N/A",
+            "\u{0131}R",
+            "UNSPEC\u{0131}F\u{0131}ED",
+            "USA",
+        ] {
+            let meta = ModelMetadata {
+                origin_country: origin.into(),
+                ..open_metadata()
+            };
+            let decision = evaluate_metadata(&meta, &policy, TransferAction::Download, &[]);
+            assert_eq!(
+                decision.tier,
+                ComplianceTier::Covered,
+                "origin {origin:?} must fail closed"
+            );
+            assert!(decision.attestation_required);
+        }
+
+        // With fail-closed disabled, a malformed code cannot match a covered
+        // country and does not manufacture a trigger.
+        let mut lenient = load_builtin_policy(DEFAULT_POLICY_NAME).unwrap();
+        lenient.fail_closed_on_missing_metadata = false;
+        let meta = ModelMetadata {
+            origin_country: "\u{0131}R".into(),
+            ..open_metadata()
+        };
+        let decision = evaluate_metadata(&meta, &lenient, TransferAction::Download, &[]);
+        assert_eq!(decision.tier, ComplianceTier::Open);
+    }
+
+    #[test]
+    fn missing_training_flops_fails_closed() {
+        let policy = load_builtin_policy(DEFAULT_POLICY_NAME).unwrap();
+        let meta = ModelMetadata {
+            training_flops_exponent: None,
+            ..open_metadata()
+        };
+        let decision = evaluate_metadata(&meta, &policy, TransferAction::Upload, &[]);
+        assert_eq!(decision.tier, ComplianceTier::Covered);
+        assert!(decision.attestation_required);
+        assert!(decision
+            .reasons
+            .iter()
+            .any(|r| r.contains("Missing training_flops_exponent")));
+
+        // Disabling fail-closed keeps an otherwise-open model open.
+        let mut lenient = load_builtin_policy(DEFAULT_POLICY_NAME).unwrap();
+        lenient.fail_closed_on_missing_metadata = false;
+        let decision = evaluate_metadata(&meta, &lenient, TransferAction::Upload, &[]);
+        assert_eq!(decision.tier, ComplianceTier::Open);
+    }
+
+    #[test]
+    fn non_positive_training_flops_fails_closed() {
+        let policy = load_builtin_policy(DEFAULT_POLICY_NAME).unwrap();
+        for flops in [0.0, -5.0] {
+            let meta = ModelMetadata {
+                training_flops_exponent: Some(flops),
+                ..open_metadata()
+            };
+            let decision = evaluate_metadata(&meta, &policy, TransferAction::Download, &[]);
+            assert_eq!(
+                decision.tier,
+                ComplianceTier::Covered,
+                "training_flops_exponent {flops} must fail closed"
+            );
+            assert!(decision.attestation_required);
+        }
+    }
+
+    #[test]
+    fn non_positive_parameters_billions_fails_closed() {
+        let policy = load_builtin_policy(DEFAULT_POLICY_NAME).unwrap();
+        for params in [0.0, -1.0] {
+            let meta = ModelMetadata {
+                parameters_billions: Some(params),
+                ..open_metadata()
+            };
+            let decision = evaluate_metadata(&meta, &policy, TransferAction::Download, &[]);
+            assert_eq!(
+                decision.tier,
+                ComplianceTier::Covered,
+                "parameters_billions {params} must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn covered_categories_match_case_insensitively() {
+        let policy = load_builtin_policy(DEFAULT_POLICY_NAME).unwrap();
+        let meta = ModelMetadata {
+            categories: vec!["Offensive_Cyber".into()],
+            ..open_metadata()
+        };
+        let decision = evaluate_metadata(&meta, &policy, TransferAction::Download, &[]);
+        assert_eq!(decision.tier, ComplianceTier::Covered);
+        assert!(decision
+            .reasons
+            .iter()
+            .any(|r| r.contains("offensive_cyber")));
+    }
+
+    #[test]
+    fn disjoint_allowlists_are_rejected() {
+        let mut first = load_builtin_policy("open-local-only").unwrap();
+        first.policy_id = "policy-a".into();
+        first.allowed_weight_extensions = [".gguf".to_string()].into_iter().collect();
+        let mut second = load_builtin_policy("open-local-only").unwrap();
+        second.policy_id = "policy-b".into();
+        second.allowed_weight_extensions = [".safetensors".to_string()].into_iter().collect();
+
+        let result = compose_policies(&[first, second]);
+        assert!(
+            matches!(result, Err(PolicyError::Invalid(_))),
+            "disjoint allowlists must be rejected, got {result:?}"
+        );
     }
 
     #[test]

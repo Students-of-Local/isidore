@@ -5,9 +5,9 @@
 //!
 //! GGUF files can be many gigabytes, so every read here is bounded: only the
 //! 8 MiB head region (magic, header, metadata/chat_template strings) and a
-//! 64 KiB tail window are ever streamed into memory. The larger head region
-//! keeps tokenizer metadata (large vocabulary arrays precede
-//! `tokenizer.chat_template`) inside the SSTI scan window.
+//! 66 KiB tail window are ever streamed into memory. After the 24-byte header
+//! validates, a streaming v2/v3 metadata walker follows every key/value pair
+//! so a template hidden past the head region is still scanned.
 
 use crate::magic::scan_text_for_ssti;
 use std::fs::File;
@@ -22,13 +22,30 @@ const MIN_HEADER_BYTES: u64 = 24;
 /// Large tokenizer vocabulary arrays can precede `tokenizer.chat_template`, so
 /// this must stay wide enough to reach the chat template in real models.
 const HEAD_REGION_BYTES: u64 = 8 * 1024 * 1024;
-/// Maximum number of trailing bytes inspected for polyglot payloads. 64 KiB
-/// covers a complete ZIP end-of-central-directory record.
-const TAIL_REGION_BYTES: u64 = 64 * 1024;
+/// Maximum number of trailing bytes inspected for polyglot payloads. 66 KiB
+/// covers the 22-byte EOCD record plus a maximum 65,535-byte comment, so a
+/// comment can never push the record out of the tail window.
+const TAIL_REGION_BYTES: u64 = 66 * 1024;
 /// Integer-overflow exploit guard for declared tensor count.
 const MAX_TENSOR_COUNT: u64 = 10_000_000;
 /// Integer-overflow exploit guard for declared key/value count.
 const MAX_KV_COUNT: u64 = 1_000_000;
+/// Upper bound on a single metadata key.
+const MAX_KV_KEY_BYTES: u64 = 1024 * 1024;
+/// Upper bound on a single metadata string value.
+const MAX_KV_STRING_BYTES: u64 = 16 * 1024 * 1024;
+/// Bytes of each string value scanned for SSTI payloads.
+const KV_STRING_SCAN_BYTES: u64 = 256 * 1024;
+/// Total bytes of string metadata scanned for SSTI payloads across the file.
+const KV_STRING_SCAN_BUDGET_BYTES: u64 = 16 * 1024 * 1024;
+/// Upper bound on declared array elements.
+const MAX_ARRAY_ELEMENTS: u64 = 10_000_000;
+/// Upper bound on string-array elements walked per file.
+const MAX_ARRAY_STRING_WALK_ELEMENTS: u64 = 4_000_000;
+/// Bytes of each string-array element scanned when the key names a template.
+const ARRAY_TEMPLATE_STRING_SCAN_BYTES: u64 = 64 * 1024;
+/// Upper bound on metadata findings so a hostile file cannot amplify the report.
+const MAX_KV_FINDINGS: usize = 64;
 /// Context label passed to the shared SSTI scanner.
 const SSTI_CONTEXT: &str = ".gguf metadata/chat_template";
 
@@ -50,6 +67,13 @@ const POLYGLOT_SIGNATURES: &[(&[u8], &str)] = &[
     (b"\xce\xfa\xed\xfe", "Mach-O 32-bit little-endian binary"),
     (b"\xca\xfe\xba\xbe", "Mach-O universal / Java class binary"),
 ];
+
+/// Result of the bounded streaming metadata walk.
+enum KvWalkOutcome {
+    Complete,
+    Malformed,
+    SyntheticFallback,
+}
 
 /// Validate a `.gguf` artifact's header, metadata strings, and trailing bytes.
 ///
@@ -119,7 +143,16 @@ pub fn validate_gguf_structure(file_path: &Path, file_size: u64) -> (Vec<String>
 
     // Scan the printable metadata/chat_template region for Jinja2 SSTI payloads.
     let head_text = latin1_to_string(&head);
-    findings.extend(scan_text_for_ssti(&head_text, SSTI_CONTEXT));
+    find_kv_hits(&mut findings, scan_text_for_ssti(&head_text, SSTI_CONTEXT));
+
+    if kv_count > 0 && kv_count <= MAX_KV_COUNT && (2..=3).contains(&version) {
+        match walk_gguf_metadata(&mut file, file_size, kv_count, &mut findings) {
+            KvWalkOutcome::Complete | KvWalkOutcome::SyntheticFallback => {}
+            KvWalkOutcome::Malformed => findings.push(format!(
+                "Malformed or truncated .gguf metadata: could not walk all {kv_count} key/value entries."
+            )),
+        }
+    }
 
     // Inspect a bounded window at EOF for appended executable/archive payloads.
     let tail_len = (file_size - 4).min(TAIL_REGION_BYTES);
@@ -141,6 +174,216 @@ pub fn validate_gguf_structure(file_path: &Path, file_size: u64) -> (Vec<String>
     }
 
     (findings, warnings)
+}
+
+fn find_kv_hits(findings: &mut Vec<String>, hits: Vec<String>) {
+    for hit in hits {
+        if findings.len() >= MAX_KV_FINDINGS {
+            return;
+        }
+        findings.push(hit);
+    }
+}
+
+fn walk_gguf_metadata(
+    file: &mut File,
+    file_size: u64,
+    kv_count: u64,
+    findings: &mut Vec<String>,
+) -> KvWalkOutcome {
+    let mut position = MIN_HEADER_BYTES;
+    let mut string_scan_budget = KV_STRING_SCAN_BUDGET_BYTES;
+    let mut array_string_elements = MAX_ARRAY_STRING_WALK_ELEMENTS;
+
+    for index in 0..kv_count {
+        let Some(key_len) = read_u64_at(file, &mut position, file_size) else {
+            return KvWalkOutcome::Malformed;
+        };
+        if key_len > MAX_KV_KEY_BYTES {
+            return if index == 0 {
+                KvWalkOutcome::SyntheticFallback
+            } else {
+                KvWalkOutcome::Malformed
+            };
+        }
+
+        let mut key_bytes = vec![0u8; usize::try_from(key_len).unwrap_or(0)];
+        if key_len > 0 && !read_bytes_at(file, &mut position, file_size, &mut key_bytes) {
+            return KvWalkOutcome::Malformed;
+        }
+        let key = String::from_utf8_lossy(&key_bytes).to_string();
+        find_kv_hits(findings, scan_text_for_ssti(&key, SSTI_CONTEXT));
+        let template_key = key.to_ascii_lowercase().contains("template");
+
+        let Some(value_type) = read_u32_at(file, &mut position, file_size) else {
+            return KvWalkOutcome::Malformed;
+        };
+
+        match value_type {
+            8 => {
+                let Some(value_len) = read_u64_at(file, &mut position, file_size) else {
+                    return KvWalkOutcome::Malformed;
+                };
+                if value_len > MAX_KV_STRING_BYTES {
+                    findings.push(format!(
+                        "Oversized .gguf string metadata for key '{key}': {value_len} bytes exceeds the 16 MiB cap."
+                    ));
+                }
+                let scan_len = value_len.min(KV_STRING_SCAN_BYTES).min(string_scan_budget);
+                if scan_len > 0 {
+                    let mut buf = vec![0u8; usize::try_from(scan_len).unwrap_or(0)];
+                    if !read_bytes_at(file, &mut position, file_size, &mut buf) {
+                        return KvWalkOutcome::Malformed;
+                    }
+                    string_scan_budget -= scan_len;
+                    find_kv_hits(
+                        findings,
+                        scan_text_for_ssti(&latin1_to_string(&buf), SSTI_CONTEXT),
+                    );
+                }
+                if !advance(
+                    file,
+                    &mut position,
+                    value_len.saturating_sub(scan_len),
+                    file_size,
+                ) {
+                    return KvWalkOutcome::Malformed;
+                }
+            }
+            9 => {
+                let Some(element_type) = read_u32_at(file, &mut position, file_size) else {
+                    return KvWalkOutcome::Malformed;
+                };
+                let Some(element_count) = read_u64_at(file, &mut position, file_size) else {
+                    return KvWalkOutcome::Malformed;
+                };
+                if element_count > MAX_ARRAY_ELEMENTS {
+                    findings.push(format!(
+                        "Oversized .gguf array metadata for key '{key}': {element_count} elements exceeds the 10,000,000 cap."
+                    ));
+                    return KvWalkOutcome::Malformed;
+                }
+                if let Some(width) = scalar_width(element_type) {
+                    let Some(total) = element_count.checked_mul(width) else {
+                        return KvWalkOutcome::Malformed;
+                    };
+                    if !advance(file, &mut position, total, file_size) {
+                        return KvWalkOutcome::Malformed;
+                    }
+                } else if element_type == 8 {
+                    for _ in 0..element_count {
+                        let Some(element_len) = read_u64_at(file, &mut position, file_size) else {
+                            return KvWalkOutcome::Malformed;
+                        };
+                        if array_string_elements == 0 {
+                            if !advance(file, &mut position, element_len, file_size) {
+                                return KvWalkOutcome::Malformed;
+                            }
+                            continue;
+                        }
+                        array_string_elements -= 1;
+                        let scan_cap = if template_key {
+                            ARRAY_TEMPLATE_STRING_SCAN_BYTES
+                        } else {
+                            0
+                        };
+                        let scan_len = element_len.min(scan_cap).min(string_scan_budget);
+                        if scan_len > 0 {
+                            let mut buf = vec![0u8; usize::try_from(scan_len).unwrap_or(0)];
+                            if !read_bytes_at(file, &mut position, file_size, &mut buf) {
+                                return KvWalkOutcome::Malformed;
+                            }
+                            string_scan_budget -= scan_len;
+                            find_kv_hits(
+                                findings,
+                                scan_text_for_ssti(&latin1_to_string(&buf), SSTI_CONTEXT),
+                            );
+                        }
+                        if !advance(
+                            file,
+                            &mut position,
+                            element_len.saturating_sub(scan_len),
+                            file_size,
+                        ) {
+                            return KvWalkOutcome::Malformed;
+                        }
+                    }
+                } else {
+                    findings.push(format!(
+                        "Unsupported .gguf array element type {element_type} for key '{key}'."
+                    ));
+                    return KvWalkOutcome::Malformed;
+                }
+            }
+            _ => {
+                let Some(width) = scalar_width(value_type) else {
+                    findings.push(format!(
+                        "Unsupported .gguf metadata value type {value_type} for key '{key}'."
+                    ));
+                    return KvWalkOutcome::Malformed;
+                };
+                if !advance(file, &mut position, width, file_size) {
+                    return KvWalkOutcome::Malformed;
+                }
+            }
+        }
+    }
+
+    KvWalkOutcome::Complete
+}
+
+fn scalar_width(value_type: u32) -> Option<u64> {
+    match value_type {
+        0 | 1 | 7 => Some(1),
+        2 | 3 => Some(2),
+        4..=6 => Some(4),
+        10..=12 => Some(8),
+        _ => None,
+    }
+}
+
+fn read_u32_at(file: &mut File, position: &mut u64, file_size: u64) -> Option<u32> {
+    let mut buf = [0u8; 4];
+    if !read_bytes_at(file, position, file_size, &mut buf) {
+        return None;
+    }
+    Some(u32::from_le_bytes(buf))
+}
+
+fn read_u64_at(file: &mut File, position: &mut u64, file_size: u64) -> Option<u64> {
+    let mut buf = [0u8; 8];
+    if !read_bytes_at(file, position, file_size, &mut buf) {
+        return None;
+    }
+    Some(u64::from_le_bytes(buf))
+}
+
+fn read_bytes_at(file: &mut File, position: &mut u64, file_size: u64, buf: &mut [u8]) -> bool {
+    let Some(end) = position.checked_add(buf.len() as u64) else {
+        return false;
+    };
+    if end > file_size {
+        return false;
+    }
+    if file.seek(SeekFrom::Start(*position)).is_err() {
+        return false;
+    }
+    if file.read_exact(buf).is_err() {
+        return false;
+    }
+    *position = end;
+    true
+}
+
+fn advance(file: &mut File, position: &mut u64, amount: u64, file_size: u64) -> bool {
+    let Some(target) = position.checked_add(amount) else {
+        return false;
+    };
+    if target > file_size {
+        return false;
+    }
+    *position = target;
+    file.seek(SeekFrom::Start(target)).is_ok()
 }
 
 /// Fill `buf` from `reader`, stopping at EOF, retrying interrupted reads.
@@ -209,6 +452,16 @@ mod tests {
         v.extend_from_slice(&tensors.to_le_bytes());
         v.extend_from_slice(&kv.to_le_bytes());
         v
+    }
+
+    fn kv_string(key: &str, value: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        out.extend_from_slice(key.as_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&(value.len() as u64).to_le_bytes());
+        out.extend_from_slice(value);
+        out
     }
 
     fn scan(bytes: &[u8]) -> (Vec<String>, Vec<String>) {
@@ -341,9 +594,24 @@ mod tests {
     }
 
     #[test]
+    fn detects_zip_eocd_behind_max_length_comment() {
+        let mut bytes = header(3, 1, 1);
+        bytes.resize(256, 0x00);
+        bytes.extend_from_slice(b"PK\x05\x06");
+        bytes.extend_from_slice(&[0u8; 16]);
+        bytes.extend_from_slice(&u16::MAX.to_le_bytes());
+        bytes.extend_from_slice(&vec![0xAA; usize::from(u16::MAX)]);
+        let (findings, _warnings) = scan(&bytes);
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.contains("end-of-central-directory") && f.contains("near end")),
+            "EOCD behind a 65,535-byte comment fell outside the tail window: {findings:?}"
+        );
+    }
+
+    #[test]
     fn detects_chat_template_ssti_beyond_old_head_region() {
-        // Real tokenizers can put large vocabulary arrays before
-        // `tokenizer.chat_template`; it must remain inside the scan window.
         let mut bytes = header(3, 1, 2);
         bytes.resize(1024 * 1024, b'v');
         bytes.extend_from_slice(
@@ -357,6 +625,65 @@ mod tests {
                 .iter()
                 .any(|f| f.contains(".gguf metadata/chat_template")),
             "SSTI past the old 512 KiB window was missed: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn detects_chat_template_ssti_past_head_region_in_kv_stream() {
+        let mut bytes = header(3, 0, 2);
+        let padding = vec![b'x'; HEAD_REGION_BYTES as usize + 512 * 1024];
+        bytes.extend_from_slice(&kv_string("tokenizer.ggml.vocab_padding", &padding));
+        bytes.extend_from_slice(&kv_string(
+            "tokenizer.chat_template",
+            b"{{ ''.__class__.__subclasses__() }}",
+        ));
+        assert!(bytes.len() > HEAD_REGION_BYTES as usize);
+        let (findings, warnings) = scan(&bytes);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.contains(".gguf metadata/chat_template")),
+            "SSTI past the 8 MiB head region was missed: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_truncated_kv_stream_after_plausible_start() {
+        let mut bytes = header(3, 0, 1);
+        bytes.extend_from_slice(&(4u64).to_le_bytes());
+        bytes.extend_from_slice(b"key1");
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        let (findings, _warnings) = scan(&bytes);
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.contains("Malformed or truncated")),
+            "truncated KV stream was not rejected: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn scans_string_array_values_for_template_ssti() {
+        let mut bytes = header(3, 0, 1);
+        let key = "tokenizer.chat_template";
+        bytes.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(key.as_bytes());
+        bytes.extend_from_slice(&9u32.to_le_bytes());
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        bytes.extend_from_slice(&2u64.to_le_bytes());
+        let first = b"hello {{ bos_token }}";
+        bytes.extend_from_slice(&(first.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(first);
+        let second = b"{{ ''.__class__ }}";
+        bytes.extend_from_slice(&(second.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(second);
+        let (findings, _warnings) = scan(&bytes);
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.contains(".gguf metadata/chat_template")),
+            "SSTI in a template string array was missed: {findings:?}"
         );
     }
 

@@ -12,7 +12,7 @@
 //! fail closed.
 
 use crate::rulepack::{AssuranceLevel, TransferAction};
-use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
 use isidore_crypto::hash::{canonical_json_bytes, sha256_hex};
 use isidore_crypto::security::validate_digest_hex;
@@ -66,8 +66,10 @@ fn default_sig_alg() -> String {
 }
 
 /// A zero-PII compliance attestation token. It never carries a real name,
-/// email, phone number, IP address, or government identifier.
+/// email, phone number, IP address, or government identifier. Unknown fields
+/// are rejected outright so nothing can ride alongside the known schema.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ComplianceAttestationToken {
     pub token_id: String,
     pub issuer_id: String,
@@ -131,7 +133,7 @@ fn reject_forbidden_pii(value: &Value) -> Result<(), AttestationError> {
     match value {
         Value::Object(map) => {
             for (key, child) in map {
-                let lower = key.to_ascii_lowercase();
+                let lower = key.trim().to_ascii_lowercase();
                 if FORBIDDEN_PII_KEYS.contains(&lower.as_str()) {
                     return Err(AttestationError::Rejected(format!(
                         "Attestation token rejected: forbidden PII field '{lower}' present."
@@ -327,11 +329,24 @@ impl RevocationList {
     }
 
     /// Revoke a publisher by raw base64 public key or by its 16-hex fingerprint.
+    /// Hex fingerprints are canonicalized to lowercase, and a raw key also
+    /// records its derived fingerprint so either form matches later.
     pub fn revoke_publisher(&mut self, key_or_fp: &str) {
         let cleaned = key_or_fp.trim();
-        if !cleaned.is_empty() {
-            self.revoked_publishers.insert(cleaned.to_string());
+        if cleaned.is_empty() {
+            return;
         }
+        if is_hex_fingerprint(cleaned) {
+            self.revoked_publishers.insert(cleaned.to_ascii_lowercase());
+            return;
+        }
+        if let Ok(raw) = STANDARD.decode(cleaned) {
+            self.revoked_publishers.insert(cleaned.to_string());
+            self.revoked_publishers
+                .insert(sha256_hex(&raw)[..16].to_string());
+            return;
+        }
+        self.revoked_publishers.insert(cleaned.to_string());
     }
 
     /// Whether a token identifier is revoked.
@@ -347,7 +362,8 @@ impl RevocationList {
             || self.revoked_issuers.contains(&(iid, "*".to_string()))
     }
 
-    /// Whether a publisher is revoked, by full key or by fingerprint.
+    /// Whether a publisher is revoked, by full key or by fingerprint. Hex
+    /// fingerprint queries match regardless of letter case.
     pub fn is_publisher_revoked(&self, public_key_b64: &str) -> bool {
         let cleaned = public_key_b64.trim();
         if cleaned.is_empty() {
@@ -356,12 +372,24 @@ impl RevocationList {
         if self.revoked_publishers.contains(cleaned) {
             return true;
         }
-        if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(cleaned) {
+        if is_hex_fingerprint(cleaned)
+            && self
+                .revoked_publishers
+                .contains(&cleaned.to_ascii_lowercase())
+        {
+            return true;
+        }
+        if let Ok(raw) = STANDARD.decode(cleaned) {
             let fingerprint = &sha256_hex(&raw)[..16];
             return self.revoked_publishers.contains(fingerprint);
         }
         false
     }
+}
+
+/// Whether a trimmed value is a canonical 16-character ASCII hex fingerprint.
+fn is_hex_fingerprint(value: &str) -> bool {
+    value.len() == 16 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Fail-closed verification of a zero-PII attestation token.
@@ -431,6 +459,11 @@ pub fn verify_attestation_token(
             "Token issued_at is in the future.".into(),
         ));
     }
+    if token.expires_at <= token.issued_at {
+        return Err(AttestationError::Rejected(
+            "Token expires_at must be strictly after issued_at.".into(),
+        ));
+    }
     if token.expires_at <= now {
         return Err(AttestationError::Rejected("Token has expired.".into()));
     }
@@ -470,8 +503,10 @@ fn db_error(error: rusqlite::Error) -> AttestationError {
 }
 
 fn configure_revocation_connection(conn: &Connection) -> Result<(), AttestationError> {
-    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
-        .map_err(db_error)?;
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout = 5000;",
+    )
+    .map_err(db_error)?;
     conn.execute_batch(REVOCATION_SCHEMA).map_err(db_error)?;
     Ok(())
 }
@@ -544,18 +579,31 @@ impl SqliteRevocationStore {
         Ok(())
     }
 
-    /// Persistently revoke a publisher by raw key or fingerprint.
+    /// Persistently revoke a publisher by raw key or fingerprint. Hex
+    /// fingerprints are canonicalized to lowercase, and a raw key also records
+    /// its derived fingerprint so either form matches later.
     pub fn revoke_publisher(&self, key_or_fp: &str) -> Result<(), AttestationError> {
         let cleaned = key_or_fp.trim();
         if cleaned.is_empty() {
             return Ok(());
         }
+        let mut rows: Vec<String> = Vec::new();
+        if is_hex_fingerprint(cleaned) {
+            rows.push(cleaned.to_ascii_lowercase());
+        } else if let Ok(raw) = STANDARD.decode(cleaned) {
+            rows.push(cleaned.to_string());
+            rows.push(sha256_hex(&raw)[..16].to_string());
+        } else {
+            rows.push(cleaned.to_string());
+        }
         let conn = self.lock()?;
-        conn.execute(
-            "INSERT OR IGNORE INTO revoked_publishers (publisher) VALUES (?1)",
-            params![cleaned],
-        )
-        .map_err(db_error)?;
+        for row in rows {
+            conn.execute(
+                "INSERT OR IGNORE INTO revoked_publishers (publisher) VALUES (?1)",
+                params![row],
+            )
+            .map_err(db_error)?;
+        }
         Ok(())
     }
 
@@ -642,34 +690,35 @@ impl SqliteRevocationStore {
     }
 
     /// O(1) indexed lookup: whether a publisher is revoked by exact base64 key or
-    /// by its 16-hex-character sha256 fingerprint, in one indexed query.
+    /// by its 16-hex-character sha256 fingerprint. Hex fingerprint queries are
+    /// normalized to lowercase, matching the canonical stored form.
     pub fn is_publisher_revoked(&self, public_key_b64: &str) -> Result<bool, AttestationError> {
         let cleaned = public_key_b64.trim();
         if cleaned.is_empty() {
             return Ok(false);
         }
-        let fingerprint = base64::engine::general_purpose::STANDARD
-            .decode(cleaned)
-            .ok()
-            .map(|raw| sha256_hex(&raw)[..16].to_string());
+        let mut candidates: BTreeSet<String> = BTreeSet::new();
+        candidates.insert(cleaned.to_string());
+        if is_hex_fingerprint(cleaned) {
+            candidates.insert(cleaned.to_ascii_lowercase());
+        }
+        if let Ok(raw) = STANDARD.decode(cleaned) {
+            candidates.insert(sha256_hex(&raw)[..16].to_string());
+        }
         let conn = self.lock()?;
-        let exists: i64 = match fingerprint {
-            Some(fp) => conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM revoked_publishers WHERE publisher IN (?1, ?2))",
-                    params![cleaned, fp],
-                    |row| row.get(0),
-                )
-                .map_err(db_error)?,
-            None => conn
+        for candidate in &candidates {
+            let exists: i64 = conn
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM revoked_publishers WHERE publisher = ?1)",
-                    params![cleaned],
+                    params![candidate],
                     |row| row.get(0),
                 )
-                .map_err(db_error)?,
-        };
-        Ok(exists != 0)
+                .map_err(db_error)?;
+            if exists != 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Fail-closed check that a token and its issuer key are not revoked, using
@@ -765,6 +814,17 @@ mod tests {
     fn strict_parser_requires_object_root() {
         assert!(ComplianceAttestationToken::from_json_strict(&json!("nope")).is_err());
         assert!(ComplianceAttestationToken::from_json_strict(&json!([1, 2, 3])).is_err());
+    }
+
+    #[test]
+    fn strict_parser_rejects_whitespace_padded_and_unknown_fields() {
+        let mut padded = clean_token_value();
+        padded[" email "] = json!("alice@example.com");
+        assert!(ComplianceAttestationToken::from_json_strict(&padded).is_err());
+
+        let mut unknown = clean_token_value();
+        unknown["nickname"] = json!("alice");
+        assert!(ComplianceAttestationToken::from_json_strict(&unknown).is_err());
     }
 
     #[test]
@@ -1012,6 +1072,87 @@ mod tests {
             0,
         )
         .is_err());
+    }
+
+    #[test]
+    fn publisher_revocation_normalizes_hex_case_and_raw_keys() {
+        let keypair = KeyPair::generate(DEFAULT_SIG_ALG).expect("keypair");
+        let public_key = keypair.public_key_b64.clone();
+        let raw = STANDARD.decode(public_key.trim()).expect("decode key");
+        let fingerprint = sha256_hex(&raw)[..16].to_string();
+        let uppercase = fingerprint.to_ascii_uppercase();
+
+        // In-memory list: uppercase fingerprint revocation matches the key and
+        // the lowercase fingerprint.
+        let mut revocations = RevocationList::default();
+        revocations.revoke_publisher(&uppercase);
+        assert!(revocations.is_publisher_revoked(&public_key));
+        assert!(revocations.is_publisher_revoked(&fingerprint));
+        assert!(revocations.is_publisher_revoked(&uppercase));
+
+        // In-memory list: raw key revocation also covers fingerprint lookups.
+        let mut revocations = RevocationList::default();
+        revocations.revoke_publisher(&public_key);
+        assert!(revocations.is_publisher_revoked(&fingerprint));
+
+        // SQLite store: uppercase fingerprint revocation matches both forms.
+        let store = SqliteRevocationStore::open_in_memory().expect("store");
+        store.revoke_publisher(&uppercase).expect("revoke");
+        assert!(store.is_publisher_revoked(&public_key).expect("lookup"));
+        assert!(store.is_publisher_revoked(&fingerprint).expect("lookup"));
+        assert!(store.is_publisher_revoked(&uppercase).expect("lookup"));
+
+        // SQLite store: raw key revocation persists the derived fingerprint.
+        let store = SqliteRevocationStore::open_in_memory().expect("store");
+        store.revoke_publisher(&public_key).expect("revoke");
+        assert!(store.is_publisher_revoked(&fingerprint).expect("lookup"));
+        let snapshot = store.snapshot().expect("snapshot");
+        assert!(snapshot.is_publisher_revoked(&fingerprint));
+        assert_eq!(snapshot.revoked_publishers.len(), 2);
+    }
+
+    #[test]
+    fn verify_rejects_inverted_attestation_window() {
+        let keypair = KeyPair::generate(DEFAULT_SIG_ALG).expect("keypair");
+        let commitment = sha256_hex(b"inverted-subject");
+        let token = issue_attestation_token(
+            "iap.example",
+            "k1",
+            &keypair,
+            &commitment,
+            vec![TransferAction::Download],
+            AssuranceLevel::KycL1,
+            true,
+            1_800,
+            1_800_000_000,
+        )
+        .expect("issue token");
+        let mut registry = TrustedIssuerRegistry::default();
+        registry.add_key(&token.issuer_id, &token.key_id, &keypair.public_key_b64);
+
+        for expires_at in [token.issued_at, token.issued_at - 60] {
+            let mut inverted = token.clone();
+            inverted.expires_at = expires_at;
+            inverted.signature = sign_payload(
+                &inverted.signable_payload(),
+                keypair.private_key_b64(),
+                &inverted.sig_alg,
+            )
+            .expect("re-sign inverted token");
+            let result = verify_attestation_token(
+                &inverted,
+                &registry,
+                TransferAction::Download,
+                AssuranceLevel::KycL1,
+                86_400,
+                1_800_000_060,
+                None,
+            );
+            assert!(
+                result.is_err(),
+                "inverted window expires_at={expires_at} must be rejected"
+            );
+        }
     }
 
     #[test]

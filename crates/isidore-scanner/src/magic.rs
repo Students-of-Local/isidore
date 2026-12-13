@@ -8,7 +8,8 @@
 //! containers, and template-injection payloads.
 
 use regex::Regex;
-use std::io::Read;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -24,6 +25,8 @@ pub const FORBIDDEN_EXECUTABLE_MAGICS: &[(&[u8], &str)] = &[
     (b"\xca\xfe\xba\xbe", "Mach-O universal or Java class binary"),
     (b"\x00asm", "WebAssembly executable module"),
     (b"#!", "Executable shell/interpreter shebang script"),
+    (b"\x80\x00", "Python pickle protocol 0 payload"),
+    (b"\x80\x01", "Python pickle protocol 1 payload"),
     (b"\x80\x02", "Python pickle protocol 2 payload"),
     (b"\x80\x03", "Python pickle protocol 3 payload"),
     (b"\x80\x04", "Python pickle protocol 4 payload"),
@@ -37,7 +40,7 @@ pub const FORBIDDEN_EXECUTABLE_MAGICS: &[(&[u8], &str)] = &[
 /// Member extensions that turn a weight archive into a code-distribution vector.
 const DANGEROUS_ARCHIVE_EXTS: &[&str] = &[
     ".pkl", ".pickle", ".py", ".pyc", ".sh", ".bash", ".exe", ".dll", ".so", ".dylib", ".bat",
-    ".ps1",
+    ".ps1", ".pt", ".pth", ".ckpt", ".bin", ".joblib", ".dill",
 ];
 
 /// Maximum ZIP entries inspected. A hostile archive can declare millions of
@@ -45,8 +48,21 @@ const DANGEROUS_ARCHIVE_EXTS: &[&str] = &[
 /// rejected as a denial-of-service vector instead of being enumerated.
 const MAX_ZIP_ENTRIES: usize = 4_096;
 
+/// Maximum central-directory size accepted before the ZIP archive is opened.
+/// The EOCD record is parsed first so a crafted archive cannot make the `zip`
+/// crate allocate hundreds of megabytes ahead of the entry-count check.
+const MAX_ZIP_CENTRAL_DIRECTORY_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Total compressed bytes a ZIP reader may consume. Deflate can expand tiny
+/// blocks without bound; the budget stops a 256 GiB zero-length-block loop.
+const ZIP_READ_BUDGET_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Bytes at EOF always searched for a ZIP end-of-central-directory record.
+/// 66 KiB covers the 22-byte EOCD record plus a maximum 65,535-byte comment.
+const ZIP_TAIL_BYTES: u64 = 66 * 1024;
+
 /// Bytes probed at the start of each ZIP member's decompressed content.
-const ZIP_MEMBER_PROBE_BYTES: usize = 16;
+const ZIP_MEMBER_PROBE_BYTES: usize = 64;
 
 /// Executable/pickle magic prefixes rejected even inside a benign-named ZIP
 /// member (`archive/data`, `weights.bin`, ...). Compressed-container magic is
@@ -60,10 +76,40 @@ const ZIP_MEMBER_FORBIDDEN_MAGICS: &[(&[u8], &str)] = &[
     (b"\xce\xfa\xed\xfe", "Mach-O 32-bit little-endian binary"),
     (b"\xca\xfe\xba\xbe", "Mach-O universal or Java class binary"),
     (b"\x00asm", "WebAssembly executable module"),
+    (b"#!", "Executable shell/interpreter shebang script"),
+    (b"\x80\x00", "Python pickle protocol 0 payload"),
+    (b"\x80\x01", "Python pickle protocol 1 payload"),
     (b"\x80\x02", "Python pickle protocol 2 payload"),
     (b"\x80\x03", "Python pickle protocol 3 payload"),
     (b"\x80\x04", "Python pickle protocol 4 payload"),
     (b"\x80\x05", "Python pickle protocol 5 payload"),
+];
+
+/// Pickle protocol 0 `GLOBAL`/`INST` module names that grant code execution.
+const PICKLE_DANGEROUS_MODULES: &[&str] = &[
+    "os",
+    "posix",
+    "nt",
+    "subprocess",
+    "builtins",
+    "__builtin__",
+    "sys",
+    "importlib",
+    "codecs",
+    "pty",
+    "shutil",
+    "socket",
+    "http",
+    "urllib",
+    "eval",
+    "exec",
+];
+
+/// ZIP end-of-central-directory signatures probed in the tail window.
+const ZIP_EOCD_SIGNATURES: &[(&[u8], &str)] = &[
+    (b"PK\x05\x06", "ZIP end-of-central-directory (EOCD)"),
+    (b"PK\x06\x06", "ZIP64 end-of-central-directory (EOCD)"),
+    (b"PK\x06\x07", "ZIP64 end-of-central-directory locator"),
 ];
 
 /// Offset of the POSIX TAR `ustar` magic inside a 512-byte header block.
@@ -89,6 +135,12 @@ fn ssti_patterns() -> &'static Vec<(Regex, &'static str)> {
                 r"(?i)cycler\.__init__|joiner\.__init__|lipsum\.__globals__",
                 "Jinja2 gadget chain",
             ),
+            (r"(?i)\|\s*attr\s*\(", "Jinja2 |attr filter gadget"),
+            (
+                r"(?i)namespace\.__init__",
+                "namespace.__init__ gadget chain",
+            ),
+            (r"\\x5f\\x5f", "hex-escaped dunder (\\x5f\\x5f)"),
         ];
         defs.iter()
             .map(|(pat, label)| {
@@ -107,6 +159,80 @@ pub fn has_pickle_magic(head: &[u8]) -> bool {
         && head
             .get(1)
             .is_some_and(|protocol| (2..=5).contains(protocol))
+}
+
+/// Detect pickle protocol 0/1 and no-op-prefixed protocol streams in an
+/// opening byte window.
+///
+/// Catches a protocol 2..5 `PROTO` opcode hidden behind pickle no-ops
+/// (`N`, `0`, `(`, `)`, `]`, `}`) as well as protocol 0 ASCII `GLOBAL`/`INST`
+/// opcodes that name a code-execution module.
+pub fn detect_pickle_stream_probe(buf: &[u8]) -> Option<&'static str> {
+    for index in 0..buf.len() {
+        if buf[index] != 0x80 {
+            continue;
+        }
+        let Some(&protocol) = buf.get(index + 1) else {
+            continue;
+        };
+        if protocol > 5 {
+            continue;
+        }
+        if index == 0 || is_pickle_noop(buf[index - 1]) {
+            return Some(if protocol <= 1 {
+                "pickle protocol 0/1 opcode stream"
+            } else {
+                "pickle protocol 2-5 opcode stream"
+            });
+        }
+    }
+
+    let mut search_from = 0usize;
+    while let Some(relative) = buf[search_from..]
+        .iter()
+        .position(|&byte| byte == b'c' || byte == b'i')
+    {
+        let start = search_from + relative;
+        search_from = start + 1;
+        let mut cursor = start + 1;
+        let module_start = cursor;
+        while cursor < buf.len()
+            && (buf[cursor].is_ascii_alphanumeric() || matches!(buf[cursor], b'_' | b'.'))
+        {
+            cursor += 1;
+        }
+        if cursor >= buf.len() || buf[cursor] != b'\n' {
+            continue;
+        }
+        let module = &buf[module_start..cursor];
+        if !pickle_module_is_dangerous(module) {
+            continue;
+        }
+        let attr_start = cursor + 1;
+        let Some(attribute_len) = buf[attr_start..].iter().position(|&byte| byte == b'\n') else {
+            continue;
+        };
+        if attribute_len == 0 {
+            continue;
+        }
+        return Some("pickle GLOBAL/INST opcode targeting a dangerous module");
+    }
+
+    None
+}
+
+fn is_pickle_noop(byte: u8) -> bool {
+    matches!(byte, b'N' | b'0' | b'(' | b')' | b']' | b'}')
+}
+
+fn pickle_module_is_dangerous(module: &[u8]) -> bool {
+    PICKLE_DANGEROUS_MODULES.iter().any(|dangerous| {
+        let dangerous = dangerous.as_bytes();
+        module == dangerous
+            || (module.len() > dangerous.len()
+                && module.starts_with(dangerous)
+                && module[dangerous.len()] == b'.')
+    })
 }
 
 /// Scan free text (chat templates, tokenizer configs, metadata) for Jinja2 /
@@ -134,15 +260,155 @@ fn has_traversal_or_absolute(name: &str) -> bool {
     name.split(['/', '\\']).any(|component| component == "..")
 }
 
-fn inspect_zip(file_path: &Path, display_name: &str, findings: &mut Vec<String>) {
-    let file = match std::fs::File::open(file_path) {
-        Ok(file) => file,
-        Err(err) => {
-            findings.push(format!("Cannot open ZIP archive '{display_name}': {err}"));
-            return;
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+fn rfind_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .rposition(|window| window == needle)
+}
+
+fn read_tail_window(file: &mut File, file_size: u64, window: u64) -> std::io::Result<Vec<u8>> {
+    let len = file_size.min(window);
+    let back = i64::try_from(len).map_err(|_| std::io::Error::other("tail window too large"))?;
+    file.seek(SeekFrom::End(-back))?;
+    let mut buf = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
+    Read::take(&mut *file, len).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+fn find_embedded_zip_eocd(tail: &[u8]) -> Option<&'static str> {
+    ZIP_EOCD_SIGNATURES
+        .iter()
+        .find(|(signature, _)| contains_subslice(tail, signature))
+        .map(|(_, label)| *label)
+}
+
+fn zip64_eocd_counts(tail: &[u8], eocd_offset: usize) -> Option<(u64, u64)> {
+    let locator = rfind_subslice(&tail[..eocd_offset], b"PK\x06\x07")?;
+    let record = rfind_subslice(&tail[..locator], b"PK\x06\x06")?;
+    let record = tail.get(record..)?;
+    if record.len() < 56 {
+        return None;
+    }
+    let entries = u64::from_le_bytes(record[32..40].try_into().ok()?);
+    let central_size = u64::from_le_bytes(record[40..48].try_into().ok()?);
+    Some((entries, central_size))
+}
+
+fn zip_eocd_offsets(tail: &[u8]) -> Vec<usize> {
+    let mut offsets = Vec::new();
+    let mut from = 0usize;
+    while let Some(rest) = tail.get(from..) {
+        let Some(relative) = rest.windows(4).position(|window| window == b"PK\x05\x06") else {
+            break;
+        };
+        let offset = from + relative;
+        offsets.push(offset);
+        from = offset + 4;
+    }
+    offsets
+}
+
+fn zip_eocd_preflight(tail: &[u8], display_name: &str, findings: &mut Vec<String>) -> bool {
+    let candidates = zip_eocd_offsets(tail);
+    if candidates.is_empty() {
+        findings.push(format!(
+            "Corrupt ZIP signature inside '{display_name}': no end-of-central-directory record within the final {} KiB.",
+            ZIP_TAIL_BYTES / 1024
+        ));
+        return false;
+    }
+
+    for eocd_offset in candidates {
+        let record = &tail[eocd_offset..];
+        if record.len() < 22 {
+            continue;
         }
-    };
-    let mut archive = match zip::ZipArchive::new(file) {
+        let mut total_entries = u64::from(u16::from_le_bytes([record[10], record[11]]));
+        let mut central_size = u64::from(u32::from_le_bytes([
+            record[12], record[13], record[14], record[15],
+        ]));
+
+        if total_entries == u64::from(u16::MAX) || central_size == u64::from(u32::MAX) {
+            if let Some((entries, size)) = zip64_eocd_counts(tail, eocd_offset) {
+                total_entries = entries;
+                central_size = size;
+            }
+        }
+
+        if total_entries > MAX_ZIP_ENTRIES as u64 {
+            findings.push(format!(
+                "ZIP archive '{display_name}' declares {total_entries} members, exceeding the {MAX_ZIP_ENTRIES}-member safety cap."
+            ));
+            return false;
+        }
+        if central_size > MAX_ZIP_CENTRAL_DIRECTORY_BYTES {
+            findings.push(format!(
+                "ZIP archive '{display_name}' declares a {central_size}-byte central directory, exceeding the {} MiB safety cap.",
+                MAX_ZIP_CENTRAL_DIRECTORY_BYTES / (1024 * 1024)
+            ));
+            return false;
+        }
+    }
+    true
+}
+
+struct BoundedReader<R> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R> BoundedReader<R> {
+    fn new(inner: R, remaining: u64) -> Self {
+        Self { inner, remaining }
+    }
+}
+
+impl<R: Read> Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.remaining == 0 {
+            return Err(std::io::Error::other(
+                "ZIP compressed-read budget exceeded (possible deflate bomb)",
+            ));
+        }
+        let allowed = buf
+            .len()
+            .min(usize::try_from(self.remaining).unwrap_or(usize::MAX));
+        let read = self.inner.read(&mut buf[..allowed])?;
+        self.remaining -= read as u64;
+        Ok(read)
+    }
+}
+
+impl<R: Seek> Seek for BoundedReader<R> {
+    fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(position)
+    }
+}
+
+fn inspect_zip(file: &mut File, display_name: &str, tail: &[u8], findings: &mut Vec<String>) {
+    if !zip_eocd_preflight(tail, display_name, findings) {
+        return;
+    }
+
+    if let Err(err) = file.seek(SeekFrom::Start(0)) {
+        findings.push(format!("Cannot rewind ZIP archive '{display_name}': {err}"));
+        return;
+    }
+
+    let reader = BoundedReader::new(&mut *file, ZIP_READ_BUDGET_BYTES);
+    let mut archive = match zip::ZipArchive::new(reader) {
         Ok(archive) => archive,
         Err(err) => {
             findings.push(format!(
@@ -160,6 +426,7 @@ fn inspect_zip(file_path: &Path, display_name: &str, findings: &mut Vec<String>)
         return;
     }
 
+    let mut seen_ranges: Vec<(u64, u64)> = Vec::with_capacity(entry_count);
     for index in 0..entry_count {
         let mut member = match archive.by_index(index) {
             Ok(member) => member,
@@ -181,7 +448,33 @@ fn inspect_zip(file_path: &Path, display_name: &str, findings: &mut Vec<String>)
             ));
         }
 
+        let range = (member.header_start(), member.data_start());
+        let overlaps = range.0 > range.1
+            || seen_ranges.iter().any(|&(start, end)| {
+                range.0 == start || range.1 == end || (range.0 < end && start < range.1)
+            });
+        if overlaps {
+            findings.push(format!(
+                "ZIP polyglot '{display_name}' member '{name}' reuses or overlaps another member's local header/data offsets (zip-bomb overlap)."
+            ));
+        } else {
+            seen_ranges.push(range);
+        }
+
+        if member.is_symlink() {
+            findings.push(format!(
+                "ZIP polyglot '{display_name}' member '{name}' is a symbolic link (archive symlink escape)."
+            ));
+            continue;
+        }
+
         if member.is_dir() {
+            if member.size() > 0 {
+                findings.push(format!(
+                    "ZIP polyglot '{display_name}' directory member '{name}' declares {} bytes of data (non-empty directory).",
+                    member.size()
+                ));
+            }
             continue;
         }
 
@@ -217,32 +510,97 @@ fn inspect_zip(file_path: &Path, display_name: &str, findings: &mut Vec<String>)
             findings.push(format!(
                 "ZIP polyglot '{display_name}' member '{name}' begins with embedded {label} magic bytes."
             ));
+        } else if let Some(label) = detect_pickle_stream_probe(head) {
+            findings.push(format!(
+                "ZIP polyglot '{display_name}' member '{name}' contains a {label} (pickle deserialization vector)."
+            ));
         }
     }
 }
 
+fn looks_like_safetensors_head(head: &[u8]) -> bool {
+    if head.len() < 9 {
+        return false;
+    }
+    let Ok(prefix) = <[u8; 8]>::try_from(&head[..8]) else {
+        return false;
+    };
+    let declared = u64::from_le_bytes(prefix);
+    declared > 0 && declared <= 16 * 1024 * 1024 && head[8] == b'{'
+}
+
+fn should_probe_pickle_stream(display_name: &str) -> bool {
+    let extension = Path::new(display_name)
+        .extension()
+        .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    !matches!(
+        extension.as_str(),
+        "txt"
+            | "md"
+            | "markdown"
+            | "rst"
+            | "json"
+            | "jsonl"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "csv"
+            | "tsv"
+            | "xml"
+            | "html"
+            | "htm"
+            | "css"
+            | "js"
+            | "ts"
+            | "py"
+            | "rs"
+            | "go"
+            | "c"
+            | "h"
+            | "cpp"
+            | "hpp"
+            | "java"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "log"
+    )
+}
+
 /// Inspect the first 512 bytes for forbidden executable, pickle, compressed,
 /// and TAR magic, then validate ZIP member names for code payloads and path
-/// traversal. Returns human-readable findings; an empty vector means clean.
+/// traversal. Always probes the final 66 KiB for a ZIP end-of-central-directory
+/// record so a ZIP/PyTorch payload appended to any weight format (including
+/// bytes prepended to a ZIP, or a ZIP hidden inside a `U8` tensor) is rejected.
+/// Returns human-readable findings; an empty vector means clean.
 pub fn scan_magic_and_archives(file_path: &Path, display_name: &str) -> Vec<String> {
     let mut findings = Vec::new();
 
-    let mut head = Vec::with_capacity(512);
-    match std::fs::File::open(file_path) {
-        Ok(file) => {
-            if let Err(err) = file.take(512).read_to_end(&mut head) {
-                findings.push(format!(
-                    "Cannot read header bytes of '{display_name}': {err}"
-                ));
-                return findings;
-            }
-        }
+    let mut file = match File::open(file_path) {
+        Ok(file) => file,
         Err(err) => {
             findings.push(format!(
                 "Cannot open '{display_name}' for inspection: {err}"
             ));
             return findings;
         }
+    };
+
+    let file_size = match file.metadata() {
+        Ok(metadata) => metadata.len(),
+        Err(err) => {
+            findings.push(format!("Cannot inspect target '{display_name}': {err}"));
+            return findings;
+        }
+    };
+
+    let mut head = Vec::with_capacity(512);
+    if let Err(err) = Read::take(&mut file, 512).read_to_end(&mut head) {
+        findings.push(format!(
+            "Cannot read header bytes of '{display_name}': {err}"
+        ));
+        return findings;
     }
 
     for (magic, label) in FORBIDDEN_EXECUTABLE_MAGICS {
@@ -260,8 +618,31 @@ pub fn scan_magic_and_archives(file_path: &Path, display_name: &str) -> Vec<Stri
         ));
     }
 
-    if head.starts_with(b"PK\x03\x04") {
-        inspect_zip(file_path, display_name, &mut findings);
+    let head_is_zip = head.starts_with(b"PK\x03\x04");
+    let tail = match read_tail_window(&mut file, file_size, ZIP_TAIL_BYTES) {
+        Ok(tail) => tail,
+        Err(err) => {
+            findings.push(format!("Cannot inspect tail of '{display_name}': {err}"));
+            Vec::new()
+        }
+    };
+
+    if head_is_zip {
+        inspect_zip(&mut file, display_name, &tail, &mut findings);
+    } else if let Some(label) = find_embedded_zip_eocd(&tail) {
+        findings.push(format!(
+            "File '{display_name}' contains a {label} record after non-ZIP content: embedded ZIP/PyTorch polyglot rejected."
+        ));
+    }
+
+    if !head_is_zip
+        && !head.starts_with(b"GGUF")
+        && !looks_like_safetensors_head(&head)
+        && should_probe_pickle_stream(display_name)
+    {
+        if let Some(label) = detect_pickle_stream_probe(&head) {
+            findings.push(format!("File '{display_name}' contains a {label}."));
+        }
     }
 
     findings
@@ -279,7 +660,7 @@ mod tests {
         (dir, path)
     }
 
-    /// CRC-32/IEEE, as ZIP stores it; the scanner now reads member contents
+    /// CRC-32/IEEE, as ZIP stores it; the scanner reads member contents
     /// through the decompressing reader, which verifies it.
     fn crc32(data: &[u8]) -> u32 {
         let mut crc = 0xFFFF_FFFFu32;
@@ -293,15 +674,37 @@ mod tests {
         !crc
     }
 
-    fn build_stored_zip(members: &[(&str, &[u8])]) -> Vec<u8> {
+    #[derive(Clone, Copy)]
+    struct RawZipMember<'a> {
+        name: &'a str,
+        data: &'a [u8],
+        version_made_by: u16,
+        external_attributes: u32,
+        local_offset_override: Option<u32>,
+    }
+
+    impl<'a> RawZipMember<'a> {
+        fn new(name: &'a str, data: &'a [u8]) -> Self {
+            Self {
+                name,
+                data,
+                version_made_by: 20,
+                external_attributes: 0,
+                local_offset_override: None,
+            }
+        }
+    }
+
+    fn build_zip_raw(members: &[RawZipMember<'_>]) -> Vec<u8> {
         let mut out = Vec::new();
         let mut central = Vec::new();
-        for (name, data) in members {
-            let name_bytes = name.as_bytes();
-            let offset = out.len() as u32;
-            let checksum = crc32(data);
+        let mut offsets = Vec::new();
 
-            // Local file header.
+        for member in members {
+            let name_bytes = member.name.as_bytes();
+            offsets.push(out.len() as u32);
+            let checksum = crc32(member.data);
+
             out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
             out.extend_from_slice(&20u16.to_le_bytes());
             out.extend_from_slice(&0u16.to_le_bytes());
@@ -309,31 +712,36 @@ mod tests {
             out.extend_from_slice(&0u16.to_le_bytes());
             out.extend_from_slice(&0u16.to_le_bytes());
             out.extend_from_slice(&checksum.to_le_bytes());
-            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(member.data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(member.data.len() as u32).to_le_bytes());
             out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
             out.extend_from_slice(&0u16.to_le_bytes());
             out.extend_from_slice(name_bytes);
-            out.extend_from_slice(data);
+            out.extend_from_slice(member.data);
+        }
 
-            // Central directory record.
+        for (member, offset) in members.iter().zip(offsets) {
+            let name_bytes = member.name.as_bytes();
+            let checksum = crc32(member.data);
+            let local_offset = member.local_offset_override.unwrap_or(offset);
+
             central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&member.version_made_by.to_le_bytes());
             central.extend_from_slice(&20u16.to_le_bytes());
             central.extend_from_slice(&0u16.to_le_bytes());
             central.extend_from_slice(&0u16.to_le_bytes());
             central.extend_from_slice(&0u16.to_le_bytes());
             central.extend_from_slice(&0u16.to_le_bytes());
             central.extend_from_slice(&checksum.to_le_bytes());
-            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(member.data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(member.data.len() as u32).to_le_bytes());
             central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
             central.extend_from_slice(&0u16.to_le_bytes());
             central.extend_from_slice(&0u16.to_le_bytes());
             central.extend_from_slice(&0u16.to_le_bytes());
             central.extend_from_slice(&0u16.to_le_bytes());
-            central.extend_from_slice(&0u32.to_le_bytes());
-            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(&member.external_attributes.to_le_bytes());
+            central.extend_from_slice(&local_offset.to_le_bytes());
             central.extend_from_slice(name_bytes);
         }
 
@@ -341,7 +749,6 @@ mod tests {
         let central_size = central.len() as u32;
         out.extend_from_slice(&central);
 
-        // End of central directory.
         out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
@@ -351,6 +758,14 @@ mod tests {
         out.extend_from_slice(&central_offset.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out
+    }
+
+    fn build_stored_zip(members: &[(&str, &[u8])]) -> Vec<u8> {
+        let specs: Vec<RawZipMember<'_>> = members
+            .iter()
+            .map(|(name, data)| RawZipMember::new(name, data))
+            .collect();
+        build_zip_raw(&specs)
     }
 
     #[test]
@@ -414,8 +829,64 @@ mod tests {
         assert!(!has_pickle_magic(b"\x80\x01payload"));
         assert!(!has_pickle_magic(b"plain text"));
         assert!(!has_pickle_magic(b""));
-        let (_dir, path) = temp_file("protocol_one.bin", b"\x80\x01payload");
-        assert!(scan_magic_and_archives(&path, "protocol_one.bin").is_empty());
+    }
+
+    #[test]
+    fn pickle_protocol_zero_and_one_are_rejected() {
+        for protocol in 0u8..=1 {
+            let head = [0x80u8, protocol, 0x00];
+            let (_dir, path) = temp_file("protocol_low.bin", &head);
+            let findings = scan_magic_and_archives(&path, "protocol_low.bin");
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| f.contains(&format!("pickle protocol {protocol}"))),
+                "protocol {protocol}: {findings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn detects_protocol_zero_global_os_system_pickle() {
+        for (payload, label) in [
+            (b"cos\nsystem\n(S'id'\ntR.".as_slice(), "GLOBAL"),
+            (b"c__builtin__\neval\n(S'1'\ntR.".as_slice(), "GLOBAL"),
+            (b"iurllib.request\nurlopen\n.".as_slice(), "INST"),
+        ] {
+            let (_dir, path) = temp_file("checkpoint.bin", payload);
+            let findings = scan_magic_and_archives(&path, "checkpoint.bin");
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| f.contains("pickle") && f.contains(label)),
+                "{label} payload was missed: {findings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn detects_noop_prefixed_pickle_protocol_four() {
+        let (_dir, path) = temp_file("checkpoint.pt", b"N0\x80\x04payload");
+        let findings = scan_magic_and_archives(&path, "checkpoint.pt");
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.contains("pickle") && f.contains("opcode stream")),
+            "no-op-prefixed protocol 4 was missed: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn detects_pickle_global_inside_zip_member_probe() {
+        let zip = build_stored_zip(&[("archive/data", b"cos\nsystem\n(S'id'\ntR.")]);
+        let (_dir, path) = temp_file("weights.zip", &zip);
+        let findings = scan_magic_and_archives(&path, "weights.zip");
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.contains("archive/data") && f.contains("pickle")),
+            "ZIP member pickle GLOBAL was missed: {findings:?}"
+        );
     }
 
     #[test]
@@ -432,6 +903,28 @@ mod tests {
                 .any(|f| f.contains("dangerous member") && f.contains("weights/data.pkl")),
             "{findings:?}"
         );
+    }
+
+    #[test]
+    fn rejects_zip_with_pytorch_member_extensions() {
+        for member in [
+            "model.pt",
+            "model.pth",
+            "model.ckpt",
+            "model.bin",
+            "model.joblib",
+            "model.dill",
+        ] {
+            let zip = build_stored_zip(&[("config.json", b"{}"), (member, b"data")]);
+            let (_dir, path) = temp_file("weights.zip", &zip);
+            let findings = scan_magic_and_archives(&path, "weights.zip");
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| f.contains("dangerous member") && f.contains(member)),
+                "{member}: {findings:?}"
+            );
+        }
     }
 
     #[test]
@@ -465,6 +958,52 @@ mod tests {
     }
 
     #[test]
+    fn rejects_zip_with_symlink_member() {
+        let mut symlink = RawZipMember::new("escape", b"/etc/passwd");
+        symlink.version_made_by = 0x0314;
+        symlink.external_attributes = 0o120_777 << 16;
+        let zip = build_zip_raw(&[symlink]);
+        let (_dir, path) = temp_file("weights.zip", &zip);
+        let findings = scan_magic_and_archives(&path, "weights.zip");
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.contains("escape") && f.contains("symbolic link")),
+            "symlink member was missed: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_zip_with_non_empty_directory_member() {
+        let zip = build_stored_zip(&[("payload/", b"hidden-data")]);
+        let (_dir, path) = temp_file("weights.zip", &zip);
+        let findings = scan_magic_and_archives(&path, "weights.zip");
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.contains("payload/") && f.contains("non-empty directory")),
+            "non-empty directory was missed: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_zip_with_overlapping_member_offsets() {
+        let mut first = RawZipMember::new("weights.bin", b"aaaa");
+        first.local_offset_override = None;
+        let mut second = RawZipMember::new("second.bin", b"bbbb");
+        second.local_offset_override = Some(0);
+        let zip = build_zip_raw(&[first, second]);
+        let (_dir, path) = temp_file("weights.zip", &zip);
+        let findings = scan_magic_and_archives(&path, "weights.zip");
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.contains("overlap") && f.contains("zip-bomb")),
+            "overlapping member offsets were missed: {findings:?}"
+        );
+    }
+
+    #[test]
     fn rejects_zip_above_entry_cap() {
         let names: Vec<String> = (0..=MAX_ZIP_ENTRIES).map(|i| format!("f{i}")).collect();
         let members: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &[][..])).collect();
@@ -476,6 +1015,50 @@ mod tests {
                 |f| f.contains("safety cap") && f.contains(&format!("{}", MAX_ZIP_ENTRIES + 1))
             ),
             "oversized ZIP was not rejected: {findings:?}"
+        );
+    }
+
+    fn over_cap_zip_with_fake_eocd_comment() -> Vec<u8> {
+        let names: Vec<String> = (0..=MAX_ZIP_ENTRIES).map(|i| format!("f{i}")).collect();
+        let members: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &[][..])).collect();
+        let mut zip = build_stored_zip(&members);
+
+        let real_eocd = zip.len() - 22;
+        zip[real_eocd + 20..real_eocd + 22].copy_from_slice(&22u16.to_le_bytes());
+        let mut fake = Vec::new();
+        fake.extend_from_slice(b"PK\x05\x06");
+        fake.extend_from_slice(&[0u8; 4]);
+        fake.extend_from_slice(&1u16.to_le_bytes());
+        fake.extend_from_slice(&1u16.to_le_bytes());
+        fake.extend_from_slice(&1u32.to_le_bytes());
+        fake.extend_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
+        fake.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&fake);
+        zip
+    }
+
+    #[test]
+    fn rejects_entry_cap_hidden_behind_fake_eocd_in_comment() {
+        let zip = over_cap_zip_with_fake_eocd_comment();
+        let (_dir, path) = temp_file("weights.zip", &zip);
+        let findings = scan_magic_and_archives(&path, "weights.zip");
+        assert!(
+            findings.iter().any(|f| f.contains("safety cap")),
+            "a fake EOCD in the comment hid the real over-cap directory: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_zip_without_eocd_in_tail() {
+        let mut zip = build_stored_zip(&[("config.json", b"{}")]);
+        zip.extend_from_slice(&vec![0xAA; 70 * 1024]);
+        let (_dir, path) = temp_file("weights.zip", &zip);
+        let findings = scan_magic_and_archives(&path, "weights.zip");
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.contains("Corrupt ZIP") && f.contains("end-of-central-directory")),
+            "ZIP whose EOCD sits outside the tail was not rejected: {findings:?}"
         );
     }
 
@@ -503,7 +1086,8 @@ mod tests {
     fn allows_zip_with_benign_members() {
         let zip = build_stored_zip(&[("config.json", b"{}"), ("model.safetensors", b"\x00\x00")]);
         let (_dir, path) = temp_file("weights.zip", &zip);
-        assert!(scan_magic_and_archives(&path, "weights.zip").is_empty());
+        let findings = scan_magic_and_archives(&path, "weights.zip");
+        assert!(findings.is_empty(), "unexpected findings: {findings:?}");
     }
 
     #[test]
@@ -513,6 +1097,39 @@ mod tests {
         assert!(
             findings.iter().any(|f| f.contains("Corrupt ZIP")),
             "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_zip_polyglot_appended_after_safetensors_tensor() {
+        let header = br#"{"w":{"dtype":"U8","shape":[4],"data_offsets":[0,4]}}"#;
+        let mut polyglot = Vec::new();
+        polyglot.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        polyglot.extend_from_slice(header);
+        polyglot.extend_from_slice(&[0u8; 4]);
+        polyglot.extend_from_slice(&build_stored_zip(&[("config.json", b"{}")]));
+
+        let (_dir, path) = temp_file("model.safetensors", &polyglot);
+        let findings = scan_magic_and_archives(&path, "model.safetensors");
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.contains("end-of-central-directory") && f.contains("polyglot")),
+            "ZIP hidden inside a U8 tensor was missed: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_zip_polyglot_with_prepended_bytes() {
+        let mut polyglot = b"PREFIX-BYTES-BEFORE-ZIP".to_vec();
+        polyglot.extend_from_slice(&build_stored_zip(&[("payload.pt", b"data")]));
+        let (_dir, path) = temp_file("weights.bin", &polyglot);
+        let findings = scan_magic_and_archives(&path, "weights.bin");
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.contains("end-of-central-directory") && f.contains("polyglot")),
+            "prepended-byte ZIP polyglot was missed: {findings:?}"
         );
     }
 
@@ -568,12 +1185,33 @@ mod tests {
             "{{ __builtins__ }}",
             "{{ self.__init__.__globals__['subprocess'] }}",
             "{{ ''.__class__.__mro__[1].__subclasses__() }}",
+            "{{ ''.__class__|attr('__mro__') }}",
+            "{{ namespace.__init__ }}",
+            "{{ ''.__class__.__mro__[1]['\\x5f\\x5fsubclasses\\x5f\\x5f'] }}",
         ] {
             assert!(
                 !scan_text_for_ssti(payload, "cfg").is_empty(),
                 "missed: {payload}"
             );
         }
+    }
+
+    #[test]
+    fn ssti_attr_filter_and_hex_dunders_are_labeled() {
+        let attr = scan_text_for_ssti("{{ x|attr('__class__') }}", "cfg");
+        assert!(attr.iter().any(|hit| hit.contains("|attr")), "{attr:?}");
+        let namespace = scan_text_for_ssti("{{ namespace.__init__ }}", "cfg");
+        assert!(
+            namespace
+                .iter()
+                .any(|hit| hit.contains("namespace.__init__")),
+            "{namespace:?}"
+        );
+        let hex = scan_text_for_ssti("payload \\x5f\\x5fclass\\x5f\\x5f", "cfg");
+        assert!(
+            hex.iter().any(|hit| hit.contains("hex-escaped dunder")),
+            "{hex:?}"
+        );
     }
 
     #[test]

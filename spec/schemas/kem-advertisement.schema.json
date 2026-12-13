@@ -1,0 +1,119 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:isidore:schema:kem-advertisement:v1",
+  "title": "Isidore Signed X-Wing KEM Advertisement",
+  "description": "Wire form of SignedKemAdvertisement from crates/isidore-crypto/src/kem.rs. A provider signs its hybrid post-quantum encapsulation key with its long-term identity key so requesters can pin the exact reply key used for end-to-end encrypted inference.",
+  "$comment": "Semantic rules that JSON Schema cannot express: expires_at MUST be greater than issued_at and the validity window MUST NOT exceed 86400 seconds. issued_at MUST NOT be more than 120 seconds in the future. peer_id MUST equal the first 16 lowercase hex characters of SHA-256 over the decoded identity_public_key_b64. The signature covers the canonical advertisement payload, which includes all fields except signature.",
+  "type": "object",
+  "required": [
+    "peer_id",
+    "kem_alg",
+    "kem_public_key_b64",
+    "issued_at",
+    "expires_at",
+    "identity_public_key_b64",
+    "identity_sig_alg",
+    "signature"
+  ],
+  "properties": {
+    "peer_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{16}$",
+      "description": "First 16 hex characters of SHA-256 over the decoded identity public key."
+    },
+    "kem_alg": {
+      "type": "string",
+      "const": "xwing-x25519-ml-kem-768"
+    },
+    "kem_public_key_b64": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9+/]{1622}==$",
+      "description": "Standard base64 of the 1216-byte X-Wing encapsulation key: ML-KEM-768 ek (1184 bytes) followed by X25519 pk (32 bytes)."
+    },
+    "issued_at": {
+      "type": "integer",
+      "minimum": -9223372036854775808,
+      "maximum": 9223372036854775807
+    },
+    "expires_at": {
+      "type": "integer",
+      "minimum": -9223372036854775808,
+      "maximum": 9223372036854775807,
+      "description": "Unix expiry in seconds. MUST be strictly greater than issued_at and no more than 86400 seconds after it."
+    },
+    "identity_public_key_b64": {
+      "type": "string",
+      "description": "Standard base64 identity public key. Its length is bound to identity_sig_alg: 32 bytes for ed25519, 1952 bytes for ml-dsa-65, 1984 bytes for the hybrid construction."
+    },
+    "identity_sig_alg": {
+      "type": "string",
+      "enum": ["ed25519", "ml-dsa-65", "ed25519+ml-dsa-65"]
+    },
+    "signature": {
+      "type": "string",
+      "description": "Standard base64 identity signature over the canonical signable payload. Its length is bound to identity_sig_alg."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "identity_sig_alg": {
+            "const": "ed25519"
+          }
+        },
+        "required": ["identity_sig_alg"]
+      },
+      "then": {
+        "properties": {
+          "identity_public_key_b64": {
+            "pattern": "^[A-Za-z0-9+/]{43}=$"
+          },
+          "signature": {
+            "pattern": "^[A-Za-z0-9+/]{86}==$"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "identity_sig_alg": {
+            "const": "ml-dsa-65"
+          }
+        },
+        "required": ["identity_sig_alg"]
+      },
+      "then": {
+        "properties": {
+          "identity_public_key_b64": {
+            "pattern": "^[A-Za-z0-9+/]{2603}=$"
+          },
+          "signature": {
+            "pattern": "^[A-Za-z0-9+/]{4412}$"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "identity_sig_alg": {
+            "const": "ed25519+ml-dsa-65"
+          }
+        },
+        "required": ["identity_sig_alg"]
+      },
+      "then": {
+        "properties": {
+          "identity_public_key_b64": {
+            "pattern": "^[A-Za-z0-9+/]{2646}==$"
+          },
+          "signature": {
+            "pattern": "^[A-Za-z0-9+/]{4498}==$"
+          }
+        }
+      }
+    }
+  ]
+}

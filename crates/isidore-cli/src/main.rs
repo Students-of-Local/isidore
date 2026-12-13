@@ -16,6 +16,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use isidore_crypto::hash::{supported_hash_algorithms, FAST_HASH_ALG};
@@ -361,6 +362,18 @@ enum Commands {
         /// (default `0` refuses every priced invoice unless a budget is set).
         #[arg(long, default_value_t = 0)]
         max_spend_atomic: u128,
+
+        /// Settlement asset pinned for automatic voucher settlement (e.g. `USDC`).
+        #[arg(long)]
+        allowed_asset: Option<String>,
+
+        /// Settlement chain id pinned for automatic voucher settlement (e.g. `8453`).
+        #[arg(long)]
+        allowed_chain_id: Option<u64>,
+
+        /// Explicitly allow remote X-Wing E2EE without a pinned `--provider-pubkey`.
+        #[arg(long)]
+        allow_unpinned_remote_e2ee: bool,
     },
 
     /// Run an OpenAI-compatible local privacy gateway (`OPENAI_BASE_URL=http://127.0.0.1:8787/v1`).
@@ -409,6 +422,23 @@ enum Commands {
         /// (default `0` refuses every priced invoice unless a budget is set).
         #[arg(long, default_value_t = 0)]
         max_spend_atomic: u128,
+
+        /// Settlement asset pinned for automatic voucher settlement (e.g. `USDC`).
+        #[arg(long)]
+        allowed_asset: Option<String>,
+
+        /// Settlement chain id pinned for automatic voucher settlement (e.g. `8453`).
+        #[arg(long)]
+        allowed_chain_id: Option<u64>,
+
+        /// Lifetime cumulative auto-signed spend cap in atomic units
+        /// (default `0` reuses `--max-spend-atomic` as the cumulative cap).
+        #[arg(long, default_value_t = 0)]
+        max_total_spend_atomic: u128,
+
+        /// Optional bearer token required on every gateway completion request.
+        #[arg(long)]
+        auth_token: Option<String>,
 
         /// Explicitly allow remote X-Wing E2EE without a pinned `--provider-pubkey`.
         #[arg(long)]
@@ -460,50 +490,113 @@ fn parse_socket_addr(host: &str, port: u16) -> Result<SocketAddr, String> {
     Ok(SocketAddr::new(ip, port))
 }
 
-fn write_secret_json(path: &Path, content: &str) -> Result<(), String> {
-    use std::io::Write;
+/// Best-effort zeroing buffer for private key material.
+///
+/// Mirrors `zeroize::Zeroizing` without adding a dependency: the bytes are
+/// overwritten on drop and a compiler fence keeps the write from being elided.
+struct ZeroizingBytes(Vec<u8>);
 
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(parent)
-                    .map_err(|e| {
-                        format!("cannot create parent directory '{}': {e}", parent.display())
-                    })?;
-            }
-            #[cfg(not(unix))]
-            {
-                fs::create_dir_all(parent).map_err(|e| {
-                    format!("cannot create parent directory '{}': {e}", parent.display())
-                })?;
-            }
-        }
+impl Drop for ZeroizingBytes {
+    fn drop(&mut self) {
+        self.0.fill(0);
+        std::hint::black_box(&self.0);
     }
+}
 
+/// Open a brand-new, mode-0600 temporary file, failing if the path exists.
+fn open_exclusive_secret(path: &Path) -> std::io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options
-        .open(path)
-        .map_err(|e| format!("cannot create key file '{}': {e}", path.display()))?;
+    let file = options.open(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let perms = fs::Permissions::from_mode(0o600);
-        file.set_permissions(perms)
-            .map_err(|e| format!("cannot set 0600 permissions on '{}': {e}", path.display()))?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
-    file.write_all(content.as_bytes())
-        .map_err(|e| format!("cannot write key file '{}': {e}", path.display()))?;
+    Ok(file)
+}
+
+fn write_secret_json(path: &Path, content: &str) -> Result<(), String> {
+    use std::io::Write as _;
+
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .map_err(|e| format!("cannot create parent directory '{}': {e}", parent.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create parent directory '{}': {e}", parent.display()))?;
+    }
+
+    let secret = ZeroizingBytes(content.as_bytes().to_vec());
+    let stem = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("secret");
+    let mut temp_path: Option<PathBuf> = None;
+    let mut file: Option<fs::File> = None;
+    for attempt in 0..8u32 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        let candidate = parent.join(format!(
+            ".{stem}.{}.{nanos}.{attempt}.tmp",
+            std::process::id()
+        ));
+        match open_exclusive_secret(&candidate) {
+            Ok(opened) => {
+                temp_path = Some(candidate);
+                file = Some(opened);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(format!(
+                    "cannot create key temp file in '{}': {error}",
+                    parent.display()
+                ))
+            }
+        }
+    }
+    let (Some(temp_path), Some(mut file)) = (temp_path, file) else {
+        return Err(format!(
+            "cannot create a unique key temp file in '{}'",
+            parent.display()
+        ));
+    };
+
+    let write_result = file.write_all(&secret.0).and_then(|()| file.sync_data());
+    if let Err(error) = write_result {
+        drop(file);
+        let _ = fs::remove_file(&temp_path);
+        return Err(format!(
+            "cannot write key file '{}': {error}",
+            path.display()
+        ));
+    }
+    drop(file);
+    if let Err(error) = fs::rename(&temp_path, path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(format!(
+            "cannot atomically replace key file '{}': {error}",
+            path.display()
+        ));
+    }
     Ok(())
 }
 
@@ -680,35 +773,41 @@ fn cmd_verify_manifest(
     check_chunks: bool,
 ) -> Result<bool, String> {
     let candidate_path = Path::new(manifest_or_ref);
-    let (manifest, store_opt) = if candidate_path.is_file() {
+    let is_file = candidate_path.is_file();
+    let data_dir_supplied = data_dir.is_some();
+    let root = resolve_data_dir(data_dir);
+    let revocation_path = root.join("state").join("revocations.sqlite3");
+    let store = if is_file && !check_chunks {
+        None
+    } else {
+        Some(ModelStore::open(&root).map_err(|e| e.to_string())?)
+    };
+    let manifest: ModelManifest = if is_file {
         let raw = fs::read_to_string(candidate_path)
             .map_err(|e| format!("cannot read manifest file '{manifest_or_ref}': {e}"))?;
-        let manifest: ModelManifest = serde_json::from_str(&raw)
-            .map_err(|e| format!("invalid manifest JSON in '{manifest_or_ref}': {e}"))?;
-        let store = if check_chunks {
-            Some(ModelStore::open(resolve_data_dir(data_dir)).map_err(|e| e.to_string())?)
-        } else {
-            None
-        };
-        (manifest, store)
+        serde_json::from_str(&raw)
+            .map_err(|e| format!("invalid manifest JSON in '{manifest_or_ref}': {e}"))?
     } else {
-        let store = ModelStore::open(resolve_data_dir(data_dir)).map_err(|e| e.to_string())?;
-        let manifest = store
+        store
+            .as_ref()
+            .ok_or_else(|| {
+                "internal error: store was not opened for a stored reference".to_string()
+            })?
             .get_manifest(manifest_or_ref)
-            .map_err(|e| e.to_string())?;
-        (manifest, Some(store))
+            .map_err(|e| e.to_string())?
     };
 
-    let revocations = match store_opt.as_ref() {
-        Some(store) => {
-            let revocation_store =
-                open_revocation_store(store.state_dir().join("revocations.sqlite3"))
-                    .map_err(|e| e.to_string())?;
-            Some(revocation_store.snapshot().map_err(|e| e.to_string())?)
-        }
-        None => None,
+    // Publisher revocations must be enforced even for a bare local JSON file:
+    // open the durable store when the operator supplied a data directory or a
+    // revocation database already exists there.
+    let revocations = if data_dir_supplied || revocation_path.is_file() {
+        let revocation_store =
+            open_revocation_store(&revocation_path).map_err(|e| e.to_string())?;
+        Some(revocation_store.snapshot().map_err(|e| e.to_string())?)
+    } else {
+        None
     };
-    let verification = match (check_chunks, store_opt.as_ref()) {
+    let verification = match (check_chunks, store.as_ref()) {
         (true, Some(store)) => store.verify_manifest(&manifest, true, revocations.as_ref()),
         _ => manifest.verify_structure_and_signature(revocations.as_ref()),
     };
@@ -846,6 +945,22 @@ async fn cmd_provide(
     key_path: Option<&Path>,
     data_dir: Option<PathBuf>,
 ) -> Result<(), String> {
+    let payment_configured =
+        price_per_1k > 0 || rpc_url.is_some() || !trusted_payer_pubkeys.is_empty();
+    if payment_configured && payout_address.is_none() {
+        return Err(
+            "refusing to start a payable provider without --payout-address: payment pricing, \
+             an RPC verifier, or trusted payer keys were supplied but no settlement address was."
+                .to_string(),
+        );
+    }
+    if payout_address.is_some() && price_per_1k == 0 {
+        return Err(
+            "refusing to start a provider with --payout-address but --price-per-1k 0: a payout \
+             address only makes sense for paid inference, so set a positive price."
+                .to_string(),
+        );
+    }
     if price_per_1k > 0
         && rpc_url.is_none()
         && trusted_payer_pubkeys.is_empty()
@@ -990,7 +1105,35 @@ async fn cmd_infer(
     voucher_key_path: Option<&Path>,
     tx_hash: Option<String>,
     max_spend_atomic: u128,
+    allowed_asset: Option<&str>,
+    allowed_chain_id: Option<u64>,
+    allow_unpinned_remote_e2ee: bool,
 ) -> Result<(), String> {
+    if encrypt && provider_pubkey.is_none() && !allow_unpinned_remote_e2ee {
+        return Err(
+            "refusing unpinned remote E2EE: --encrypt requires --provider-pubkey <b64> so the \
+             KEM advertisement is bound to a known identity, or pass \
+             --allow-unpinned-remote-e2ee to accept a trust-on-first-use key."
+                .to_string(),
+        );
+    }
+    if voucher_key_path.is_some() && tx_hash.is_some() {
+        return Err(
+            "--voucher-key and --tx-hash are mutually exclusive: a 402 invoice settles with one \
+             proof method, not both."
+                .to_string(),
+        );
+    }
+    if voucher_key_path.is_some()
+        && max_spend_atomic > 0
+        && (allowed_asset.is_none() || allowed_chain_id.is_none())
+    {
+        return Err(
+            "automatic voucher spending requires --allowed-asset and --allowed-chain-id so an \
+             invoice cannot settle a different asset or chain than the budget was sized for."
+                .to_string(),
+        );
+    }
     let client = InferenceClient::new(proxy, allow_private).map_err(|e| e.to_string())?;
     let request = InferenceRequest {
         model_id,
@@ -1011,7 +1154,31 @@ async fn cmd_infer(
 
     let callback: Option<PaymentCallback> = if let Some(key_path) = voucher_key_path {
         let key = load_identity_key(key_path)?;
+        let asset_pin = allowed_asset.map(|asset| asset.trim().to_string());
+        let chain_pin = allowed_chain_id;
         Some(Box::new(move |invoice: &InferenceInvoice| {
+            if let Some(expected) = asset_pin.as_deref() {
+                if !invoice.asset.eq_ignore_ascii_case(expected) {
+                    return Err(InferenceError::PaymentRequired {
+                        message: format!(
+                            "invoice '{}' settles in '{}' but --allowed-asset is '{}'; refusing to auto-sign",
+                            invoice.invoice_id, invoice.asset, expected
+                        ),
+                        invoice: Some(Box::new(invoice.clone())),
+                    });
+                }
+            }
+            if let Some(expected) = chain_pin {
+                if invoice.chain_id != expected {
+                    return Err(InferenceError::PaymentRequired {
+                        message: format!(
+                            "invoice '{}' settles on chain {} but --allowed-chain-id is {}; refusing to auto-sign",
+                            invoice.invoice_id, invoice.chain_id, expected
+                        ),
+                        invoice: Some(Box::new(invoice.clone())),
+                    });
+                }
+            }
             if invoice.amount_atomic > max_spend_atomic {
                 return Err(InferenceError::PaymentRequired {
                     message: format!(
@@ -1060,6 +1227,10 @@ async fn cmd_gateway(
     policy_spec: &str,
     voucher_key_path: Option<&Path>,
     max_spend_atomic: u128,
+    allowed_asset: Option<String>,
+    allowed_chain_id: Option<u64>,
+    max_total_spend_atomic: u128,
+    auth_token: Option<String>,
     allow_unpinned_remote_e2ee: bool,
     data_dir: Option<PathBuf>,
 ) -> Result<(), String> {
@@ -1084,6 +1255,10 @@ async fn cmd_gateway(
         attestation: None,
         payer_key,
         max_spend_atomic,
+        max_total_spend_atomic,
+        allowed_asset,
+        allowed_chain_id,
+        local_auth_token: auth_token,
         allow_unpinned_remote_e2ee,
         trusted_issuers: TrustedIssuerRegistry::default(),
         revocations: Some(Arc::new(revocation_store)),
@@ -1269,6 +1444,9 @@ async fn main() -> ExitCode {
             voucher_key,
             tx_hash,
             max_spend_atomic,
+            allowed_asset,
+            allowed_chain_id,
+            allow_unpinned_remote_e2ee,
         } => cmd_infer(
             model_id,
             &provider,
@@ -1283,6 +1461,9 @@ async fn main() -> ExitCode {
             voucher_key.as_deref(),
             tx_hash,
             max_spend_atomic,
+            allowed_asset.as_deref(),
+            allowed_chain_id,
+            allow_unpinned_remote_e2ee,
         )
         .await
         .map(|()| true),
@@ -1298,6 +1479,10 @@ async fn main() -> ExitCode {
             policy,
             voucher_key,
             max_spend_atomic,
+            allowed_asset,
+            allowed_chain_id,
+            max_total_spend_atomic,
+            auth_token,
             allow_unpinned_remote_e2ee,
             data_dir,
         } => cmd_gateway(
@@ -1311,6 +1496,10 @@ async fn main() -> ExitCode {
             &policy,
             voucher_key.as_deref(),
             max_spend_atomic,
+            allowed_asset,
+            allowed_chain_id,
+            max_total_spend_atomic,
+            auth_token,
             allow_unpinned_remote_e2ee,
             data_dir,
         )

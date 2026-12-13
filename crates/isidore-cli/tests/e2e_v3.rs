@@ -18,7 +18,7 @@ use isidore_crypto::DONATION_EVM_ADDRESS;
 use isidore_net::gossip::PeerGossipTable;
 use isidore_net::sentinel::{BoundedSentinel, SentinelConfig};
 use isidore_payments::invoice::{PricingSchedule, SignedVoucherVerifier};
-use isidore_policy::attestation::{SqliteRevocationStore, TrustedIssuerRegistry};
+use isidore_policy::attestation::{open_sqlite, SqliteRevocationStore, TrustedIssuerRegistry};
 use isidore_policy::ledger::ReceiptLedger;
 use isidore_policy::rulepack::{load_builtin_policy, ModelMetadata, DEFAULT_POLICY_NAME};
 use isidore_server::gateway::{GatewayConfig, GatewayState, OpenAIGatewayServer};
@@ -231,6 +231,10 @@ async fn full_v3_pipeline_pack_swarm_pull_verify_paid_e2ee_gateway() {
         attestation: None,
         payer_key: Some(payer_key.clone()),
         max_spend_atomic: 1_000_000,
+        max_total_spend_atomic: 1_000_000,
+        allowed_asset: Some("USDC".into()),
+        allowed_chain_id: Some(8453),
+        local_auth_token: None,
         allow_unpinned_remote_e2ee: false,
         trusted_issuers: TrustedIssuerRegistry::default(),
         revocations: None,
@@ -300,6 +304,10 @@ async fn full_v3_pipeline_pack_swarm_pull_verify_paid_e2ee_gateway() {
             attestation: None,
             payer_key: Some(payer_key.clone()),
             max_spend_atomic: 0,
+            max_total_spend_atomic: 1_000_000,
+            allowed_asset: Some("USDC".into()),
+            allowed_chain_id: Some(8453),
+            local_auth_token: None,
             allow_unpinned_remote_e2ee: false,
             trusted_issuers: TrustedIssuerRegistry::default(),
             revocations: None,
@@ -335,17 +343,21 @@ async fn full_v3_pipeline_pack_swarm_pull_verify_paid_e2ee_gateway() {
     let wrong_key = KeyPair::generate(HYBRID_PQ_SIG_ALG).expect("wrong provider key");
     let mitm_state = Arc::new(GatewayState::new(
         Arc::clone(&client_store),
-        policy,
+        policy.clone(),
         Arc::new(EchoBackend),
         GatewayConfig {
-            remote_provider_url: Some(provider_url),
+            remote_provider_url: Some(provider_url.clone()),
             expected_provider_pubkey: Some(wrong_key.public_key_b64),
             encrypt_remote: true,
             proxy_url: None,
             allow_private_remote: true,
             attestation: None,
-            payer_key: Some(payer_key),
+            payer_key: Some(payer_key.clone()),
             max_spend_atomic: 1_000_000,
+            max_total_spend_atomic: 1_000_000,
+            allowed_asset: Some("USDC".into()),
+            allowed_chain_id: Some(8453),
+            local_auth_token: None,
             allow_unpinned_remote_e2ee: false,
             trusted_issuers: TrustedIssuerRegistry::default(),
             revocations: None,
@@ -370,6 +382,132 @@ async fn full_v3_pipeline_pack_swarm_pull_verify_paid_e2ee_gateway() {
         .await
         .expect("mitm chat request");
     assert_eq!(mitm_resp.status(), reqwest::StatusCode::BAD_GATEWAY);
+
+    // 8. CSRF guard: a zero-preflight text/plain POST is refused with 415.
+    let csrf_resp = http
+        .post(format!("http://{gateway_addr}/v1/chat/completions"))
+        .header(reqwest::header::CONTENT_TYPE, "text/plain")
+        .body(r#"{"model":"local/courage-e2e","messages":[{"role":"user","content":"csrf"}]}"#)
+        .send()
+        .await
+        .expect("csrf chat request");
+    assert_eq!(
+        csrf_resp.status(),
+        reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        "text/plain browser CSRF must be refused before any inference"
+    );
+
+    // 9. Asset pin: a USDC quote is refused when the gateway is pinned to ETH.
+    let asset_state = Arc::new(GatewayState::new(
+        Arc::clone(&client_store),
+        policy.clone(),
+        Arc::new(EchoBackend),
+        GatewayConfig {
+            remote_provider_url: Some(provider_url.clone()),
+            expected_provider_pubkey: Some(provider_key.public_key_b64.clone()),
+            encrypt_remote: true,
+            proxy_url: None,
+            allow_private_remote: true,
+            attestation: None,
+            payer_key: Some(payer_key.clone()),
+            max_spend_atomic: 1_000_000,
+            max_total_spend_atomic: 1_000_000,
+            allowed_asset: Some("ETH".into()),
+            allowed_chain_id: Some(8453),
+            local_auth_token: None,
+            allow_unpinned_remote_e2ee: false,
+            trusted_issuers: TrustedIssuerRegistry::default(),
+            revocations: None,
+            receipt_ledger: None,
+        },
+    ));
+    let asset_server = OpenAIGatewayServer::bind(bind_addr, Arc::clone(&asset_state))
+        .await
+        .expect("bind asset gateway");
+    let asset_addr = asset_server.local_addr().expect("asset local addr");
+    let asset_task = tokio::spawn(async move {
+        let _ = asset_server.run().await;
+    });
+    let asset_resp = http
+        .post(format!("http://{asset_addr}/v1/chat/completions"))
+        .json(&json!({
+            "model": "local/courage-e2e",
+            "messages": [{ "role": "user", "content": "wrong asset" }],
+            "max_tokens": 64
+        }))
+        .send()
+        .await
+        .expect("asset mismatch chat request");
+    assert_eq!(
+        asset_resp.status(),
+        reqwest::StatusCode::BAD_GATEWAY,
+        "an asset-mismatched invoice must never be auto-signed"
+    );
+    assert_eq!(
+        *asset_state.cumulative_spend_atomic.lock().expect("spend"),
+        0
+    );
+    asset_task.abort();
+
+    // 10. Cumulative cap: the second invoice is refused once lifetime spend would exceed the cap.
+    let cap_state = Arc::new(GatewayState::new(
+        Arc::clone(&client_store),
+        policy.clone(),
+        Arc::new(EchoBackend),
+        GatewayConfig {
+            remote_provider_url: Some(provider_url.clone()),
+            expected_provider_pubkey: Some(provider_key.public_key_b64.clone()),
+            encrypt_remote: true,
+            proxy_url: None,
+            allow_private_remote: true,
+            attestation: None,
+            payer_key: Some(payer_key.clone()),
+            max_spend_atomic: 1_000_000,
+            max_total_spend_atomic: 4_000,
+            allowed_asset: Some("USDC".into()),
+            allowed_chain_id: Some(8453),
+            local_auth_token: None,
+            allow_unpinned_remote_e2ee: false,
+            trusted_issuers: TrustedIssuerRegistry::default(),
+            revocations: None,
+            receipt_ledger: None,
+        },
+    ));
+    let cap_server = OpenAIGatewayServer::bind(bind_addr, Arc::clone(&cap_state))
+        .await
+        .expect("bind cap gateway");
+    let cap_addr = cap_server.local_addr().expect("cap local addr");
+    let cap_task = tokio::spawn(async move {
+        let _ = cap_server.run().await;
+    });
+    let cap_body = json!({
+        "model": "local/courage-e2e",
+        "messages": [{ "role": "user", "content": "budgeted call" }],
+        "max_tokens": 64
+    });
+    let first_cap = http
+        .post(format!("http://{cap_addr}/v1/chat/completions"))
+        .json(&cap_body)
+        .send()
+        .await
+        .expect("first capped chat request");
+    assert_eq!(first_cap.status(), reqwest::StatusCode::OK);
+    let second_cap = http
+        .post(format!("http://{cap_addr}/v1/chat/completions"))
+        .json(&cap_body)
+        .send()
+        .await
+        .expect("second capped chat request");
+    assert_eq!(
+        second_cap.status(),
+        reqwest::StatusCode::BAD_GATEWAY,
+        "the cumulative spend cap must refuse further auto-signing"
+    );
+    assert_eq!(
+        *cap_state.cumulative_spend_atomic.lock().expect("spend"),
+        3_200
+    );
+    cap_task.abort();
 
     gateway_task.abort();
     mitm_task.abort();
@@ -581,4 +719,219 @@ fn cli_smoke_keygen_publish_and_verify_manifest() {
     let verify_json: Value = serde_json::from_slice(&verify_out.stdout).expect("verify json");
     assert_eq!(verify_json["valid"], true);
     assert_eq!(verify_json["chunks_checked"], true);
+}
+
+#[test]
+fn cli_provide_fails_closed_on_incomplete_payment_config() {
+    let bin = env!("CARGO_BIN_EXE_isid");
+
+    let unpaid = Command::new(bin)
+        .args(["provide", "--price-per-1k", "1000"])
+        .output()
+        .expect("run isid provide without payout");
+    assert!(
+        !unpaid.status.success(),
+        "paid provider without a payout address must fail closed"
+    );
+    assert!(
+        String::from_utf8_lossy(&unpaid.stderr).contains("payout-address"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&unpaid.stderr)
+    );
+
+    let free_with_payout = Command::new(bin)
+        .args([
+            "provide",
+            "--payout-address",
+            DONATION_EVM_ADDRESS,
+            "--price-per-1k",
+            "0",
+        ])
+        .output()
+        .expect("run isid provide with free price");
+    assert!(
+        !free_with_payout.status.success(),
+        "a payout address with a zero price must fail closed"
+    );
+    assert!(
+        String::from_utf8_lossy(&free_with_payout.stderr).contains("price-per-1k"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&free_with_payout.stderr)
+    );
+}
+
+#[test]
+fn cli_infer_rejects_unpinned_encrypt_and_conflicting_payment_modes() {
+    let bin = env!("CARGO_BIN_EXE_isid");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let key_path = dir.path().join("payer.key.json");
+
+    let unpinned = Command::new(bin)
+        .args([
+            "infer",
+            "local/model",
+            "--provider",
+            "http://127.0.0.1:1",
+            "--prompt",
+            "hello",
+            "--encrypt",
+        ])
+        .output()
+        .expect("run isid infer without a pinned key");
+    assert!(!unpinned.status.success());
+    assert!(
+        String::from_utf8_lossy(&unpinned.stderr).contains("provider-pubkey"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&unpinned.stderr)
+    );
+
+    let conflicting = Command::new(bin)
+        .args([
+            "infer",
+            "local/model",
+            "--provider",
+            "http://127.0.0.1:1",
+            "--prompt",
+            "hello",
+            "--voucher-key",
+            key_path.to_str().unwrap(),
+            "--tx-hash",
+            "0xabc",
+        ])
+        .output()
+        .expect("run isid infer with conflicting payment modes");
+    assert!(!conflicting.status.success());
+    assert!(
+        String::from_utf8_lossy(&conflicting.stderr).contains("mutually exclusive"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&conflicting.stderr)
+    );
+
+    let unpinned_budget = Command::new(bin)
+        .args([
+            "infer",
+            "local/model",
+            "--provider",
+            "http://127.0.0.1:1",
+            "--prompt",
+            "hello",
+            "--voucher-key",
+            key_path.to_str().unwrap(),
+            "--max-spend-atomic",
+            "500",
+        ])
+        .output()
+        .expect("run isid infer with an unpinned voucher budget");
+    assert!(!unpinned_budget.status.success());
+    assert!(
+        String::from_utf8_lossy(&unpinned_budget.stderr).contains("allowed-asset"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&unpinned_budget.stderr)
+    );
+}
+
+#[test]
+fn cli_verify_manifest_honors_publisher_revocation_from_data_dir() {
+    let bin = env!("CARGO_BIN_EXE_isid");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let key_path = dir.path().join("id.key.json");
+    let data_dir = dir.path().join("store");
+    let model_path = dir.path().join("tiny.gguf");
+    let manifest_path = dir.path().join("manifest.json");
+    fs::write(&model_path, valid_gguf_bytes(256)).expect("write gguf");
+
+    let keygen_out = Command::new(bin)
+        .args([
+            "keygen",
+            "--kind",
+            "identity",
+            "--sig-alg",
+            HYBRID_PQ_SIG_ALG,
+            "--out",
+            key_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run isid keygen");
+    assert!(keygen_out.status.success());
+
+    let publish_out = Command::new(bin)
+        .args([
+            "publish",
+            model_path.to_str().unwrap(),
+            "--id",
+            "local/e2e-revoked",
+            "--origin",
+            "US",
+            "--params",
+            "1.5",
+            "--hash-alg",
+            FAST_HASH_ALG,
+            "--key",
+            key_path.to_str().unwrap(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run isid publish");
+    assert!(
+        publish_out.status.success(),
+        "publish failed: {}",
+        String::from_utf8_lossy(&publish_out.stderr)
+    );
+    fs::write(&manifest_path, &publish_out.stdout).expect("write manifest file");
+
+    let key_json: Value =
+        serde_json::from_slice(&fs::read(&key_path).expect("read key")).expect("key json");
+    let public_key = key_json["public_key_b64"]
+        .as_str()
+        .expect("public key")
+        .to_string();
+
+    let verify_args = [
+        "verify-manifest",
+        manifest_path.to_str().unwrap(),
+        "--data-dir",
+        data_dir.to_str().unwrap(),
+    ];
+    let before = Command::new(bin)
+        .args(verify_args)
+        .output()
+        .expect("verify manifest before revocation");
+    assert!(
+        before.status.success(),
+        "manifest must verify before revocation: {}",
+        String::from_utf8_lossy(&before.stderr)
+    );
+    let before_json: Value = serde_json::from_slice(&before.stdout).expect("verify json");
+    assert_eq!(before_json["valid"], true);
+    assert_eq!(before_json["chunks_checked"], false);
+
+    let revocation_store = open_sqlite(data_dir.join("state").join("revocations.sqlite3"))
+        .expect("open revocation store");
+    revocation_store
+        .revoke_publisher(&public_key)
+        .expect("revoke publisher");
+
+    let after = Command::new(bin)
+        .args(verify_args)
+        .output()
+        .expect("verify manifest after revocation");
+    assert!(
+        !after.status.success(),
+        "a revoked publisher must fail local-file verification"
+    );
+    let after_json: Value = serde_json::from_slice(&after.stdout).expect("verify json");
+    assert_eq!(after_json["valid"], false);
+    assert!(
+        after_json["errors"]
+            .as_array()
+            .expect("errors")
+            .iter()
+            .any(|error| error
+                .as_str()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .contains("revoked")),
+        "expected a revocation error: {after_json}"
+    );
 }

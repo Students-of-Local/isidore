@@ -12,6 +12,7 @@
 //! with [`safe_resolve_under`], streams chunks into a temporary file, checks the
 //! full-file digest, and atomically renames the result into place.
 
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -608,6 +609,11 @@ impl ModelStore {
     }
 
     /// Read a chunk, optionally re-hashing the stored bytes against `digest`.
+    ///
+    /// The stored blob is inspected with [`std::fs::symlink_metadata`] first so
+    /// a symlink or special file planted at the content address is rejected,
+    /// and blobs larger than [`MAX_CHUNK_SIZE`] are refused before they can be
+    /// read into memory.
     pub fn get_chunk(
         &self,
         digest: &str,
@@ -617,6 +623,35 @@ impl ModelStore {
         let digest =
             validate_digest_hex(digest).map_err(|error| StoreError::Security(error.to_string()))?;
         let path = self.chunk_path(&digest)?;
+        let metadata = std::fs::symlink_metadata(&path).map_err(|error| match error.kind() {
+            ErrorKind::NotFound => StoreError::NotFound(format!(
+                "Chunk {}... not found in local store.",
+                short_hash(&digest)
+            )),
+            _ => StoreError::Io(format!(
+                "Cannot inspect chunk '{}': {error}",
+                path.display()
+            )),
+        })?;
+        if metadata.file_type().is_symlink() {
+            return Err(StoreError::Security(format!(
+                "Refusing to read chunk '{}': the path is a symbolic link.",
+                path.display()
+            )));
+        }
+        if !metadata.is_file() {
+            return Err(StoreError::Security(format!(
+                "Refusing to read chunk '{}': the path is not a regular file.",
+                path.display()
+            )));
+        }
+        if metadata.len() > MAX_CHUNK_SIZE as u64 {
+            return Err(StoreError::Security(format!(
+                "Refusing to read chunk '{}': stored blob is {} bytes, above the {MAX_CHUNK_SIZE} byte chunk ceiling.",
+                path.display(),
+                metadata.len()
+            )));
+        }
         let data = std::fs::read(&path).map_err(|error| match error.kind() {
             ErrorKind::NotFound => StoreError::NotFound(format!(
                 "Chunk {}... not found in local store.",
@@ -891,28 +926,40 @@ impl ModelStore {
         };
 
         if check_chunks_present {
-            let chunks: Vec<&ChunkRef> = manifest
-                .files
-                .iter()
-                .flat_map(|file| file.chunks.iter())
-                .collect();
-            let chunk_errors: Vec<String> = chunks
+            // Deduplicate by digest first so a manifest that references the
+            // same blob many times is read and hashed from disk exactly once;
+            // every declared `ChunkRef::size` is still checked against the
+            // verified blob length in memory (Core-H13).
+            let mut declared_sizes: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+            for chunk in manifest.files.iter().flat_map(|file| file.chunks.iter()) {
+                if let Ok(digest) = validate_digest_hex(&chunk.sha256) {
+                    declared_sizes.entry(digest).or_default().push(chunk.size);
+                }
+            }
+
+            let chunk_errors: Vec<String> = declared_sizes
                 .par_iter()
-                .filter_map(|chunk| {
-                    let digest = validate_digest_hex(&chunk.sha256).ok()?;
-                    match self.get_chunk(&digest, &manifest.hash_alg, true) {
-                        Ok(data) if data.len() as u64 == chunk.size => None,
-                        Ok(data) => Some(format!(
-                            "Chunk {}... size mismatch: manifest declares {} bytes, stored chunk has {} bytes.",
-                            short_hash(&digest),
-                            chunk.size,
-                            data.len()
-                        )),
-                        Err(error) => Some(format!(
+                .flat_map_iter(|(digest, sizes)| {
+                    let mut failures: Vec<String> = Vec::new();
+                    match self.get_chunk(digest, &manifest.hash_alg, true) {
+                        Ok(data) => {
+                            for size in sizes {
+                                if data.len() as u64 != *size {
+                                    failures.push(format!(
+                                        "Chunk {}... size mismatch: manifest declares {} bytes, stored chunk has {} bytes.",
+                                        short_hash(digest),
+                                        size,
+                                        data.len()
+                                    ));
+                                }
+                            }
+                        }
+                        Err(error) => failures.push(format!(
                             "Chunk {}... failed verification: {error}",
-                            short_hash(&digest)
+                            short_hash(digest)
                         )),
                     }
+                    failures
                 })
                 .collect();
             errors.extend(chunk_errors);
@@ -926,17 +973,45 @@ impl ModelStore {
     }
 
     /// Fully verify `manifest` and atomically assemble its files byte-for-byte.
+    ///
+    /// Fails closed on any file the manifest marks `format_safe: false`; use
+    /// [`Self::assemble_model_with_unsafe`] for an explicit local opt-in. Every
+    /// assembled file is deep-scanned before it is renamed into place.
     pub fn assemble_model(
         &self,
         manifest: &ModelManifest,
         output_dir: Option<&Path>,
         revocations: Option<&RevocationList>,
     ) -> Result<PathBuf, StoreError> {
+        self.assemble_model_with_unsafe(manifest, output_dir, revocations, false)
+    }
+
+    /// Like [`Self::assemble_model`], but `allow_unsafe_formats` controls only
+    /// the manifest's own `format_safe` declaration. The deep artifact scan
+    /// still runs unconditionally before any file is published.
+    pub fn assemble_model_with_unsafe(
+        &self,
+        manifest: &ModelManifest,
+        output_dir: Option<&Path>,
+        revocations: Option<&RevocationList>,
+        allow_unsafe_formats: bool,
+    ) -> Result<PathBuf, StoreError> {
         if let Err(errors) = self.verify_manifest(manifest, true, revocations) {
             return Err(StoreError::Security(format!(
                 "Cannot assemble unverified model: {}",
                 errors.join("; ")
             )));
+        }
+
+        if !allow_unsafe_formats {
+            let unsafe_files = manifest.unsafe_files();
+            if !unsafe_files.is_empty() {
+                return Err(StoreError::Security(format!(
+                    "Refusing to assemble model {}: manifest marks files unsafe ({}).",
+                    short_hash(&manifest.merkle_root),
+                    unsafe_files.join(", ")
+                )));
+            }
         }
 
         let target_root = match output_dir {
@@ -1012,19 +1087,18 @@ impl ModelStore {
         drop(writer);
 
         // Fail-closed deep scan of the assembled file before promoting it into
-        // place so peers cannot smuggle malware via a claimed `format_safe: true`.
-        // Dispatch format checks by the logical manifest path, not the `.tmp`
-        // staging suffix, so `.safetensors`/`.gguf`/`.json`/`.onnx` scanners run.
-        if entry.format_safe {
-            let report = scan_artifact_deep_as(&tmp_path, &entry.path);
-            if !report.safe {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(StoreError::Security(format!(
-                    "Refusing to assemble unsafe artifact '{}': {}",
-                    entry.path,
-                    report.findings.join("; ")
-                )));
-            }
+        // place. The scan is unconditional: an untrusted manifest cannot skip
+        // it by claiming `format_safe: false`. Dispatch format checks by the
+        // logical manifest path, not the `.tmp` staging suffix, so
+        // `.safetensors`/`.gguf`/`.json`/`.onnx` scanners run.
+        let report = scan_artifact_deep_as(&tmp_path, &entry.path);
+        if !report.safe {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(StoreError::Security(format!(
+                "Refusing to assemble unsafe artifact '{}': {}",
+                entry.path,
+                report.findings.join("; ")
+            )));
         }
 
         // Re-verify the destination is still a plain path right before rename.
@@ -1660,5 +1734,239 @@ mod tests {
             .expect_err("SSTI JSON claiming format_safe must fail closed");
         assert!(matches!(err, StoreError::Security(_)), "{err}");
         assert!(!json_out.join("tokenizer_config.json").exists());
+    }
+
+    #[test]
+    fn assemble_model_rejects_format_safe_false_and_leaves_no_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ModelStore::open(dir.path().join("store")).expect("open store");
+
+        // An executable payload declared `format_safe: false` must never be
+        // assembled: the old code skipped the deep scan for such entries.
+        let poisoned = b"\x7fELF\x02\x01\x01\x00payload-not-a-model".to_vec();
+        let digest = store
+            .put_chunk(&poisoned, None, FAST_HASH_ALG)
+            .expect("put chunk");
+        let merkle_root =
+            compute_merkle_root(std::slice::from_ref(&digest), FAST_HASH_ALG).expect("merkle root");
+        let manifest = ModelManifest {
+            schema_version: "1.0".to_string(),
+            metadata: sample_metadata("evil/executable"),
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            hash_alg: FAST_HASH_ALG.to_string(),
+            sig_alg: DEFAULT_SIG_ALG.to_string(),
+            files: vec![FileEntry {
+                path: "model.bin".to_string(),
+                size: poisoned.len() as u64,
+                sha256: digest.clone(),
+                format_safe: false,
+                chunks: vec![ChunkRef {
+                    index: 0,
+                    size: poisoned.len() as u64,
+                    sha256: digest,
+                }],
+            }],
+            merkle_root,
+            created_at: 1_700_000_000,
+            publisher_public_key: String::new(),
+            signature: String::new(),
+        };
+
+        let output = dir.path().join("assembled");
+        std::fs::create_dir_all(&output).expect("output dir");
+        let error = store
+            .assemble_model(&manifest, Some(&output), None)
+            .expect_err("format_safe false must be rejected");
+        assert!(matches!(error, StoreError::Security(_)), "{error:?}");
+        assert_eq!(
+            std::fs::read_dir(&output).expect("read output").count(),
+            0,
+            "a rejected assembly must leave zero files behind"
+        );
+
+        // Even the explicit unsafe opt-in still deep-scans the payload.
+        let error = store
+            .assemble_model_with_unsafe(&manifest, Some(&output), None, true)
+            .expect_err("deep scan must reject an executable payload");
+        assert!(matches!(error, StoreError::Security(_)), "{error:?}");
+        assert_eq!(
+            std::fs::read_dir(&output).expect("read output").count(),
+            0,
+            "deep-scan rejection must leave zero files behind"
+        );
+    }
+
+    #[test]
+    fn assemble_model_with_unsafe_allows_declared_unsafe_safe_content() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ModelStore::open(dir.path().join("store")).expect("open store");
+
+        let bytes = gguf_bytes(700);
+        let digest = store
+            .put_chunk(&bytes, None, FAST_HASH_ALG)
+            .expect("put chunk");
+        let merkle_root =
+            compute_merkle_root(std::slice::from_ref(&digest), FAST_HASH_ALG).expect("merkle root");
+        let file = FileEntry {
+            path: "opted-in.gguf".to_string(),
+            size: bytes.len() as u64,
+            sha256: digest.clone(),
+            format_safe: false,
+            chunks: vec![ChunkRef {
+                index: 0,
+                size: bytes.len() as u64,
+                sha256: digest,
+            }],
+        };
+        let manifest = ModelManifest {
+            schema_version: "1.0".to_string(),
+            metadata: sample_metadata("local/opted-in"),
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            hash_alg: FAST_HASH_ALG.to_string(),
+            sig_alg: DEFAULT_SIG_ALG.to_string(),
+            files: vec![file],
+            merkle_root,
+            created_at: 1_700_000_000,
+            publisher_public_key: String::new(),
+            signature: String::new(),
+        };
+
+        let strict_out = dir.path().join("strict");
+        let error = store
+            .assemble_model(&manifest, Some(&strict_out), None)
+            .expect_err("strict assembly must reject format_safe false");
+        assert!(matches!(error, StoreError::Security(_)), "{error:?}");
+
+        let opted_out = dir.path().join("opted-in");
+        store
+            .assemble_model_with_unsafe(&manifest, Some(&opted_out), None, true)
+            .expect("safe content assembles under explicit opt-in");
+        assert_eq!(
+            std::fs::read(opted_out.join("opted-in.gguf")).expect("read assembled"),
+            bytes
+        );
+    }
+
+    #[test]
+    fn verify_manifest_deduplicates_chunk_reads_and_checks_every_ref_size() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ModelStore::open(dir.path().join("store")).expect("open store");
+
+        let payload = gguf_bytes(900);
+        let digest = store
+            .put_chunk(&payload, None, FAST_HASH_ALG)
+            .expect("put chunk");
+        let chunk_size = payload.len() as u64;
+        let merkle_root = compute_merkle_root(
+            &[
+                digest.clone(),
+                digest.clone(),
+                digest.clone(),
+                digest.clone(),
+            ],
+            FAST_HASH_ALG,
+        )
+        .expect("merkle root");
+
+        let entry = |path: &str, declared: [u64; 2]| FileEntry {
+            path: path.to_string(),
+            size: declared[0] + declared[1],
+            sha256: digest.clone(),
+            chunks: vec![
+                ChunkRef {
+                    index: 0,
+                    size: declared[0],
+                    sha256: digest.clone(),
+                },
+                ChunkRef {
+                    index: 1,
+                    size: declared[1],
+                    sha256: digest.clone(),
+                },
+            ],
+            format_safe: true,
+        };
+
+        let mut manifest = ModelManifest {
+            schema_version: "1.0".to_string(),
+            metadata: sample_metadata("local/dedup"),
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            hash_alg: FAST_HASH_ALG.to_string(),
+            sig_alg: DEFAULT_SIG_ALG.to_string(),
+            files: vec![
+                entry("weights/a.gguf", [chunk_size, chunk_size]),
+                entry("weights/b.gguf", [chunk_size, chunk_size]),
+            ],
+            merkle_root,
+            created_at: 1_700_000_000,
+            publisher_public_key: String::new(),
+            signature: String::new(),
+        };
+        store
+            .verify_manifest(&manifest, true, None)
+            .expect("duplicate chunk refs verify with one read per unique digest");
+
+        // One duplicate ref lies about its size; structural sums stay valid,
+        // so only the verified blob length can catch it.
+        manifest.files[1] = entry("weights/b.gguf", [chunk_size, chunk_size - 1]);
+        let errors = store
+            .verify_manifest(&manifest, true, None)
+            .expect_err("a wrong duplicate ref size must fail");
+        assert!(
+            errors.iter().any(|error| error.contains("size mismatch")),
+            "unexpected errors: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn get_chunk_rejects_symlinked_and_oversized_blobs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ModelStore::open(dir.path().join("store")).expect("open store");
+
+        let oversized_digest = isidore_crypto::hash::sha256_hex(b"oversized-chunk");
+        let oversized_path = store.chunk_path(&oversized_digest).expect("chunk path");
+        std::fs::create_dir_all(oversized_path.parent().expect("parent")).expect("chunk dir");
+        let oversized = File::create(&oversized_path).expect("create sparse blob");
+        oversized
+            .set_len(MAX_CHUNK_SIZE as u64 + 1)
+            .expect("sparse length");
+        drop(oversized);
+        let error = store
+            .get_chunk(&oversized_digest, FAST_HASH_ALG, true)
+            .expect_err("oversized blob must be rejected before reading");
+        assert!(matches!(error, StoreError::Security(_)), "{error:?}");
+        assert!(error.to_string().contains("chunk ceiling"), "{error}");
+
+        let directory_digest = isidore_crypto::hash::sha256_hex(b"directory-chunk");
+        let directory_path = store.chunk_path(&directory_digest).expect("chunk path");
+        std::fs::create_dir_all(&directory_path).expect("directory at chunk path");
+        let error = store
+            .get_chunk(&directory_digest, FAST_HASH_ALG, true)
+            .expect_err("non-regular blob must be rejected");
+        assert!(matches!(error, StoreError::Security(_)), "{error:?}");
+        assert!(error.to_string().contains("not a regular file"), "{error}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let real = gguf_bytes(128);
+            let real_digest = store
+                .put_chunk(&real, None, FAST_HASH_ALG)
+                .expect("put chunk");
+            let link_digest = isidore_crypto::hash::sha256_hex(b"symlinked-chunk");
+            let link_path = store.chunk_path(&link_digest).expect("chunk path");
+            std::fs::create_dir_all(link_path.parent().expect("parent")).expect("chunk dir");
+            symlink(
+                store.chunk_path(&real_digest).expect("real path"),
+                &link_path,
+            )
+            .expect("symlink chunk");
+            let error = store
+                .get_chunk(&link_digest, FAST_HASH_ALG, true)
+                .expect_err("symlinked blob must be rejected");
+            assert!(matches!(error, StoreError::Security(_)), "{error:?}");
+            assert!(error.to_string().contains("symbolic link"), "{error}");
+        }
     }
 }

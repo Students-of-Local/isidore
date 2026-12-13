@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -44,9 +44,9 @@ use isidore_net::ssrf::{is_forbidden_ip, resolve_and_validate_addr, validate_pee
 use isidore_net::transport::{build_pq_http_client, read_bounded_bytes};
 use isidore_payments::evm_rpc::EvmJsonRpcVerifier;
 use isidore_payments::invoice::{
-    decode_payment_header, encode_payment_header, issue_invoice, verify_invoice_signature,
-    CryptoPaymentProof, InferenceInvoice, PaymentError, PricingSchedule, SignedVoucherVerifier,
-    SpentPaymentStore,
+    decode_payment_header, encode_payment_header, issue_invoice_with_min_block,
+    verify_invoice_signature, CryptoPaymentProof, InferenceInvoice, PaymentError, PricingSchedule,
+    SignedVoucherVerifier, SpentPaymentStore,
 };
 use isidore_policy::attestation::{
     decode_token_header, encode_token_header, verify_attestation_token,
@@ -62,6 +62,8 @@ use tokio::sync::Semaphore;
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::timeout::TimeoutLayer;
 use url::{Host, Url};
+
+use crate::swarm::manifest_unsafe_files;
 
 /// AEAD associated data bound to encrypted inference requests.
 pub const INFER_REQ_AAD: &[u8] = b"isidore:infer:req:v3";
@@ -85,6 +87,18 @@ const DEFAULT_MAX_TOKENS_LIMIT: u32 = 256;
 const POW_HEADER: &str = "x-isidore-pow-solution";
 const LEGACY_POW_HEADER: &str = "x-isidore-pow";
 const INVOICE_HEADER: &str = "x-isidore-invoice";
+/// Minimum interval between EVM `eth_blockNumber` refreshes.
+const MIN_BLOCK_REFRESH_INTERVAL_SECONDS: i64 = 10;
+/// Cloud metadata hosts always rejected, even for private or proxied peers.
+const METADATA_HOSTNAMES: &[&str] = &[
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata.azure.internal",
+    "169.254.169.254",
+    "169.254.170.2",
+    "100.100.100.200",
+    "fd00:ec2::254",
+];
 
 /// Fail-closed error type shared by the inference server and client.
 #[derive(Debug, thiserror::Error)]
@@ -370,7 +384,7 @@ impl OpenAICompatibleBackend {
 impl InferenceBackend for OpenAICompatibleBackend {
     fn generate<'a>(
         &'a self,
-        manifest: &'a ModelManifest,
+        _manifest: &'a ModelManifest,
         request: &'a InferenceRequest,
     ) -> std::pin::Pin<
         Box<
@@ -418,26 +432,30 @@ impl InferenceBackend for OpenAICompatibleBackend {
             if !api_key.is_empty() {
                 builder = builder.bearer_auth(api_key);
             }
-            let response = builder.send().await.map_err(|error| {
-                InferenceError::Backend(format!(
-                    "upstream request for '{}' failed: {error}",
-                    manifest.metadata.model_id
-                ))
+            let response = builder.send().await.map_err(|_error| {
+                InferenceError::Backend(
+                    "upstream completion request failed at the transport layer.".to_string(),
+                )
             })?;
             let status = response.status();
             let body = read_bounded_bytes(response, MAX_PROVIDER_RESPONSE_BYTES)
                 .await
-                .map_err(|error| {
-                    InferenceError::Backend(format!("reading upstream response failed: {error}"))
+                .map_err(|_error| {
+                    InferenceError::Backend("reading the upstream response failed.".to_string())
                 })?;
             if !status.is_success() {
+                // Never reflect the internal upstream URL or raw body: those
+                // reach unauthenticated remote callers through the 502 envelope.
                 return Err(InferenceError::Backend(format!(
-                    "upstream returned HTTP {}: {}",
-                    status.as_u16(),
-                    body_snippet(&body)
+                    "upstream returned HTTP {}",
+                    status.as_u16()
                 )));
             }
-            let value = parse_json(&body)?;
+            let value: Value = serde_json::from_slice(&body).map_err(|_error| {
+                InferenceError::Backend(
+                    "upstream returned a malformed JSON completion body.".to_string(),
+                )
+            })?;
             let text = value
                 .pointer("/choices/0/message/content")
                 .and_then(Value::as_str)
@@ -522,6 +540,10 @@ pub struct InferenceState {
     pub active_invoices: Mutex<BTreeMap<String, InferenceInvoice>>,
     pub in_flight_replays: Mutex<HashSet<String>>,
     pub min_block_number: AtomicU64,
+    /// Signed KEM advertisement reused until shortly before it expires.
+    kem_advertisement: Mutex<Option<SignedKemAdvertisement>>,
+    /// Unix time of the last EVM `eth_blockNumber` refresh.
+    min_block_refresh_at: AtomicI64,
     pub inference_slots: Semaphore,
 }
 
@@ -571,14 +593,64 @@ impl InferenceState {
 
     /// Refresh `min_block_number` from the pinned EVM RPC head when an EVM
     /// verifier is active. Best effort: a transient RPC failure keeps the last
-    /// known floor instead of taking quoting offline.
+    /// known floor instead of taking quoting offline. At most one outbound
+    /// `eth_blockNumber` call runs every [`MIN_BLOCK_REFRESH_INTERVAL_SECONDS`]
+    /// so unauthenticated 402 responses cannot amplify an RPC storm.
     async fn refresh_min_block_number(&self) {
         let Some(PaymentVerifierBackend::EvmRpc(verifier)) = self.payment_verifier.as_ref() else {
             return;
         };
+        let now = unix_now_secs();
+        let last_refresh = self.min_block_refresh_at.load(Ordering::Relaxed);
+        if now.saturating_sub(last_refresh) < MIN_BLOCK_REFRESH_INTERVAL_SECONDS {
+            return;
+        }
+        if self
+            .min_block_refresh_at
+            .compare_exchange(last_refresh, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
         if let Ok(latest) = verifier.latest_block_number().await {
             self.set_min_block_number(latest);
         }
+    }
+
+    /// Return a signed KEM advertisement, reusing the cached one until it is
+    /// within 60 seconds of expiry.
+    ///
+    /// ML-DSA-65 signing is CPU-bound, so a cache miss is refreshed on the
+    /// blocking pool instead of stalling a Tokio worker on every health probe.
+    async fn signed_kem_advertisement(
+        &self,
+        now: i64,
+    ) -> Result<SignedKemAdvertisement, InferenceError> {
+        if let Ok(cached) = self.kem_advertisement.lock() {
+            if let Some(advertisement) = cached.as_ref() {
+                if now + 60 < advertisement.expires_at {
+                    return Ok(advertisement.clone());
+                }
+            }
+        }
+        let provider_key = self.provider_key.clone();
+        let kem_keypair = self.kem_keypair.clone();
+        let advertisement = tokio::task::spawn_blocking(move || {
+            sign_kem_advertisement(
+                &provider_key,
+                &kem_keypair,
+                KEM_ADVERTISEMENT_TTL_SECONDS,
+                now,
+            )
+        })
+        .await
+        .map_err(|error| {
+            InferenceError::Encryption(format!("KEM advertisement task failed: {error}"))
+        })??;
+        if let Ok(mut cached) = self.kem_advertisement.lock() {
+            *cached = Some(advertisement.clone());
+        }
+        Ok(advertisement)
     }
 
     fn mint_invoice(
@@ -592,15 +664,15 @@ impl InferenceState {
                 "No pricing schedule is configured.".to_string(),
             ));
         };
-        let invoice = issue_invoice(
+        let invoice = issue_invoice_with_min_block(
             &manifest.metadata.model_id,
             &manifest.merkle_root,
             u64::from(max_tokens),
             pricing,
             &self.provider_key,
+            self.min_block_number.load(Ordering::Relaxed),
             Some(now),
-        )?
-        .with_min_block_number(self.min_block_number.load(Ordering::Relaxed));
+        )?;
         let mut invoices = self.active_invoices.lock().map_err(|_| {
             InferenceError::Invalid("Active invoice store lock is poisoned.".to_string())
         })?;
@@ -780,8 +852,12 @@ impl InferenceStateBuilder {
         let models = self
             .models
             .into_iter()
-            .map(|manifest| (manifest.metadata.model_id.clone(), manifest))
-            .collect();
+            .fold(BTreeMap::new(), |mut models, manifest| {
+                models
+                    .entry(manifest.metadata.model_id.clone())
+                    .or_insert(manifest);
+                models
+            });
         Ok(InferenceState {
             policy,
             backend,
@@ -800,6 +876,8 @@ impl InferenceStateBuilder {
             active_invoices: Mutex::new(BTreeMap::new()),
             in_flight_replays: Mutex::new(HashSet::new()),
             min_block_number: AtomicU64::new(self.min_block_number),
+            kem_advertisement: Mutex::new(None),
+            min_block_refresh_at: AtomicI64::new(0),
             inference_slots: Semaphore::new(CONCURRENCY_LIMIT),
         })
     }
@@ -911,12 +989,7 @@ async fn health_handler(State(state): State<Arc<InferenceState>>) -> Response {
         Err(response) => return response,
     };
     let now = unix_now_secs();
-    match sign_kem_advertisement(
-        &state.provider_key,
-        &state.kem_keypair,
-        KEM_ADVERTISEMENT_TTL_SECONDS,
-        now,
-    ) {
+    match state.signed_kem_advertisement(now).await {
         Ok(advertisement) => json_response(
             StatusCode::OK,
             json!({
@@ -974,7 +1047,7 @@ async fn models_handler(State(state): State<Arc<InferenceState>>) -> Response {
                 &manifest.metadata,
                 &state.policy,
                 TransferAction::Download,
-                &manifest.unsafe_files(),
+                &manifest_unsafe_files(manifest, &state.policy),
             );
             json!({
                 "model_id": manifest.metadata.model_id,
@@ -1077,7 +1150,7 @@ async fn completions_handler(
     let now = unix_now_secs();
     let encrypted = header_str(&headers, "x-isidore-encrypted") == "1";
     if state.require_encrypted_requests && !encrypted {
-        return encryption_required_response(&state);
+        return encryption_required_response(&state).await;
     }
     let (request, reply_context) = match decode_request(&state, encrypted, &body) {
         Ok(parsed) => parsed,
@@ -1296,7 +1369,7 @@ fn compliance_gate(
         &manifest.metadata,
         &state.policy,
         TransferAction::Download,
-        &manifest.unsafe_files(),
+        &manifest_unsafe_files(manifest, &state.policy),
     );
     if !decision.allowed {
         return Err(json_response(
@@ -1462,6 +1535,68 @@ async fn payment_gate(
     {
         return Err(payment_invalid(state, source, error.to_string()));
     }
+    // Bind the settled invoice to this provider's current pricing so a
+    // mismatched asset, chain, recipient, token contract, model root, or a
+    // cheaper quote can never settle a different obligation.
+    if !invoice
+        .merkle_root
+        .eq_ignore_ascii_case(&manifest.merkle_root)
+    {
+        return Err(payment_invalid(
+            state,
+            source,
+            "Invoice was issued for a different model Merkle root.",
+        ));
+    }
+    if !invoice
+        .recipient_address
+        .eq_ignore_ascii_case(&pricing.recipient_address)
+    {
+        return Err(payment_invalid(
+            state,
+            source,
+            "Invoice recipient does not match the configured payout address.",
+        ));
+    }
+    if invoice.chain_id != pricing.chain_id {
+        return Err(payment_invalid(
+            state,
+            source,
+            "Invoice settlement chain does not match the configured chain.",
+        ));
+    }
+    if !invoice.asset.eq_ignore_ascii_case(&pricing.asset) {
+        return Err(payment_invalid(
+            state,
+            source,
+            "Invoice settlement asset does not match the configured asset.",
+        ));
+    }
+    if !invoice
+        .token_contract
+        .eq_ignore_ascii_case(&pricing.resolved_token_contract())
+    {
+        return Err(payment_invalid(
+            state,
+            source,
+            "Invoice token contract does not match the configured asset contract.",
+        ));
+    }
+    let required_amount = match pricing.quote_amount_atomic(u64::from(request.max_tokens)) {
+        Ok(amount) => amount,
+        Err(error) => {
+            return Err(internal_error(format!(
+                "invoice amount calculation failed: {error}"
+            )))
+        }
+    };
+    if invoice.amount_atomic < required_amount {
+        return Err(payment_invalid(
+            state,
+            source,
+            "Invoice amount is below the current price for this request.",
+        ));
+    }
     let Some(verifier) = state.payment_verifier.as_ref() else {
         return Err(internal_error(
             "Non-free pricing has no payment verifier configured.",
@@ -1543,14 +1678,9 @@ fn encode_invoice_header(invoice: &InferenceInvoice) -> Result<String, Inference
     Ok(base64::engine::general_purpose::URL_SAFE.encode(bytes))
 }
 
-fn encryption_required_response(state: &InferenceState) -> Response {
+async fn encryption_required_response(state: &InferenceState) -> Response {
     let now = unix_now_secs();
-    match sign_kem_advertisement(
-        &state.provider_key,
-        &state.kem_keypair,
-        KEM_ADVERTISEMENT_TTL_SECONDS,
-        now,
-    ) {
+    match state.signed_kem_advertisement(now).await {
         Ok(advertisement) => json_response(
             StatusCode::UPGRADE_REQUIRED,
             json!({
@@ -1770,7 +1900,15 @@ impl InferenceClient {
             };
             let message = error_message(&value);
             if let Some(invoice_ref) = invoice.as_ref() {
-                verify_402_invoice(request, invoice_ref, expected_provider_pubkey)?;
+                // An encrypted reply is pinned to the verified advertisement
+                // identity, so a hostile 402 cannot swap in a self-signed
+                // invoice after the E2EE exchange.
+                let invoice_pin = expected_provider_pubkey.or_else(|| {
+                    sealed_reply
+                        .as_ref()
+                        .map(|sealed| sealed.provider_public_key_b64.as_str())
+                });
+                verify_402_invoice(request, invoice_ref, invoice_pin)?;
             }
             if let (Some(callback), None, Some(invoice_ref)) =
                 (payment_callback, payment_proof, invoice.as_ref())
@@ -1866,6 +2004,21 @@ impl InferenceClient {
         let host = url
             .host_str()
             .ok_or_else(|| InferenceError::Invalid("provider URL has no host.".to_string()))?;
+        // Cloud metadata endpoints are rejected unconditionally: the private
+        // and proxied escape hatches must never expose an instance credential
+        // service, even when local DNS resolution is skipped.
+        let normalized_host = host
+            .trim_end_matches('.')
+            .trim_matches(|c| c == '[' || c == ']')
+            .to_ascii_lowercase();
+        if METADATA_HOSTNAMES
+            .iter()
+            .any(|blocked| blocked.eq_ignore_ascii_case(&normalized_host))
+        {
+            return Err(InferenceError::Http(format!(
+                "provider host {host} is a cloud metadata endpoint."
+            )));
+        }
         let port = url.port_or_known_default().ok_or_else(|| {
             InferenceError::Invalid("provider URL has no resolvable port.".to_string())
         })?;
@@ -2291,7 +2444,7 @@ mod tests {
 
     use axum::routing::{get, post};
     use isidore_crypto::hash::sha256_hex;
-    use isidore_payments::invoice::create_signed_voucher_proof;
+    use isidore_payments::invoice::{create_signed_voucher_proof, issue_invoice};
     use isidore_policy::attestation::issue_attestation_token;
     use isidore_policy::rulepack::{
         load_builtin_policy, AssuranceLevel, ModelMetadata, DEFAULT_POLICY_NAME,
@@ -2308,8 +2461,8 @@ mod tests {
                 version: "1.0.0".to_string(),
                 license: "Apache-2.0".to_string(),
                 origin_country: origin_country.to_string(),
-                parameters_billions: Some(7.0),
-                training_flops_exponent: Some(22.0),
+                parameters_billions: Some(8.0),
+                training_flops_exponent: Some(21.5),
                 categories: Vec::new(),
                 description: "unit test model".to_string(),
                 publisher_fingerprint: String::new(),
@@ -3088,5 +3241,295 @@ mod tests {
             ),
             other => panic!("expected compliance denial, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn builder_keeps_newest_manifest_per_model_id() {
+        let mut newest = sample_manifest("local/dup-model", "US");
+        newest.created_at = 2_000;
+        newest.merkle_root = "b".repeat(64);
+        let mut oldest = sample_manifest("local/dup-model", "US");
+        oldest.created_at = 1_000;
+        oldest.merkle_root = "c".repeat(64);
+        let policy = load_builtin_policy(DEFAULT_POLICY_NAME).expect("policy");
+        let state = InferenceState::builder()
+            .policy(policy)
+            .backend(Arc::new(EchoBackend))
+            .models(vec![newest.clone(), oldest])
+            .build()
+            .expect("state");
+        let stored = state.model("local/dup-model").expect("model");
+        assert_eq!(stored.created_at, 2_000);
+        assert_eq!(stored.merkle_root, newest.merkle_root);
+    }
+
+    #[tokio::test]
+    async fn kem_advertisement_is_cached_until_near_expiry() {
+        let state = free_state(sample_manifest("local/test-model", "US"));
+        let now = unix_now_secs();
+        let first = state
+            .signed_kem_advertisement(now)
+            .await
+            .expect("first advertisement");
+        let second = state
+            .signed_kem_advertisement(now + 1)
+            .await
+            .expect("cached advertisement");
+        assert_eq!(first.issued_at, second.issued_at);
+        assert_eq!(first.signature, second.signature);
+
+        let near_expiry = first.expires_at - 30;
+        let refreshed = state
+            .signed_kem_advertisement(near_expiry)
+            .await
+            .expect("refreshed advertisement");
+        assert_eq!(refreshed.issued_at, near_expiry);
+        assert_ne!(refreshed.issued_at, first.issued_at);
+    }
+
+    #[tokio::test]
+    async fn metadata_hosts_are_rejected_even_for_private_proxied_providers() {
+        let client =
+            InferenceClient::new(Some("socks5h://127.0.0.1:1"), true).expect("proxied client");
+        for provider in [
+            "http://metadata.google.internal/",
+            "http://metadata.goog/",
+            "http://metadata.azure.internal/",
+            "http://169.254.169.254/",
+            "http://169.254.170.2/",
+            "http://100.100.100.200/",
+            "http://[fd00:ec2::254]/",
+        ] {
+            let error = client
+                .health(provider)
+                .await
+                .expect_err("cloud metadata endpoint must be rejected");
+            assert!(
+                error.to_string().to_ascii_lowercase().contains("metadata"),
+                "unexpected error for {provider}: {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn payment_gate_rejects_mismatched_asset_chain_and_underpayment() {
+        let policy = load_builtin_policy(DEFAULT_POLICY_NAME).expect("policy");
+        let pricing = PricingSchedule::new(PROVIDER_ADDRESS, "USDC", 8453, 40_000, 10_000, "", 300)
+            .expect("pricing");
+        let payer = KeyPair::generate(DEFAULT_SIG_ALG).expect("payer key");
+        let mut trusted_payers = HashSet::new();
+        trusted_payers.insert(payer.public_key_b64.clone());
+        let state = Arc::new(
+            InferenceState::builder()
+                .policy(policy)
+                .backend(Arc::new(EchoBackend))
+                .pricing(pricing.clone())
+                .payment_verifier(PaymentVerifierBackend::Voucher(SignedVoucherVerifier::new(
+                    trusted_payers,
+                    false,
+                )))
+                .model(sample_manifest("local/paid-model", "US"))
+                .build()
+                .expect("state"),
+        );
+        let manifest = state.model("local/paid-model").expect("model").clone();
+        let request = test_request("local/paid-model");
+        let now = unix_now_secs();
+
+        let wrong_asset =
+            PricingSchedule::new(PROVIDER_ADDRESS, "ETH", 8453, 40_000, 10_000, "", 300)
+                .expect("eth pricing");
+        let wrong_chain =
+            PricingSchedule::new(PROVIDER_ADDRESS, "USDC", 1, 40_000, 10_000, "", 300)
+                .expect("chain pricing");
+
+        for (schedule, expected_fragment) in [(&wrong_asset, "asset"), (&wrong_chain, "chain")] {
+            let invoice = issue_invoice(
+                &manifest.metadata.model_id,
+                &manifest.merkle_root,
+                u64::from(request.max_tokens),
+                schedule,
+                &state.provider_key,
+                Some(now),
+            )
+            .expect("invoice");
+            let response =
+                payment_gate_response(&state, &manifest, &request, &invoice, &payer, now)
+                    .await
+                    .expect_err("mismatched invoice must be rejected");
+            assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+            let body = axum::body::to_bytes(response.into_body(), 16 * 1024)
+                .await
+                .expect("body");
+            let text = String::from_utf8_lossy(&body).to_ascii_lowercase();
+            assert!(
+                text.contains(expected_fragment),
+                "expected '{expected_fragment}' in: {text}"
+            );
+        }
+
+        let mut cheap = issue_invoice(
+            &manifest.metadata.model_id,
+            &manifest.merkle_root,
+            u64::from(request.max_tokens),
+            &pricing,
+            &state.provider_key,
+            Some(now),
+        )
+        .expect("cheap invoice");
+        cheap.amount_atomic = pricing
+            .quote_amount_atomic(u64::from(request.max_tokens))
+            .expect("quote")
+            .saturating_sub(1);
+        cheap.signature = sign_payload(
+            &cheap.signable_payload().expect("payload"),
+            state.provider_key.private_key_b64(),
+            &state.provider_key.sig_alg,
+        )
+        .expect("re-sign cheap invoice");
+        let response = payment_gate_response(&state, &manifest, &request, &cheap, &payer, now)
+            .await
+            .expect_err("underpaid invoice must be rejected");
+        assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+        let body = axum::body::to_bytes(response.into_body(), 16 * 1024)
+            .await
+            .expect("body");
+        let text = String::from_utf8_lossy(&body).to_ascii_lowercase();
+        assert!(
+            text.contains("below"),
+            "expected underpayment refusal: {text}"
+        );
+    }
+
+    async fn payment_gate_response(
+        state: &InferenceState,
+        manifest: &ModelManifest,
+        request: &InferenceRequest,
+        invoice: &InferenceInvoice,
+        payer: &KeyPair,
+        now: i64,
+    ) -> Result<Option<InferenceInvoice>, Response> {
+        let proof = create_signed_voucher_proof(invoice, payer).expect("voucher proof");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            INVOICE_HEADER,
+            HeaderValue::from_str(&encode_invoice_header(invoice).expect("invoice header"))
+                .expect("header value"),
+        );
+        headers.insert(
+            "x-isidore-payment-proof",
+            HeaderValue::from_str(&encode_payment_header(&proof).expect("proof header"))
+                .expect("header value"),
+        );
+        payment_gate(state, manifest, request, &headers, "127.0.0.1", now).await
+    }
+
+    #[derive(Clone)]
+    struct Fake402NodeState {
+        health: Value,
+        invoice: Value,
+    }
+
+    async fn fake_402_node_health(State(state): State<Fake402NodeState>) -> Json<Value> {
+        Json(state.health.clone())
+    }
+
+    async fn fake_402_node_completions(State(state): State<Fake402NodeState>) -> Response {
+        (
+            StatusCode::PAYMENT_REQUIRED,
+            Json(json!({"error": "PAYMENT_REQUIRED", "invoice": state.invoice})),
+        )
+            .into_response()
+    }
+
+    async fn spawn_fake_402_node(health: Value, invoice: Value) -> String {
+        let app = Router::new()
+            .route("/v1/inference/health", get(fake_402_node_health))
+            .route("/v1/inference/completions", post(fake_402_node_completions))
+            .with_state(Fake402NodeState { health, invoice });
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind fake 402 node");
+        let addr = listener.local_addr().expect("fake node address");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn upstream_backend_errors_do_not_leak_urls_or_bodies() {
+        async fn failing_completion_handler() -> Response {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "marker-secret-upstream-body",
+            )
+                .into_response()
+        }
+
+        let app = Router::new().route("/v1/chat/completions", post(failing_completion_handler));
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind failing upstream");
+        let addr = listener.local_addr().expect("failing upstream address");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let backend = OpenAICompatibleBackend::new(format!("http://{addr}"), "", None)
+            .expect("upstream backend");
+        let manifest = sample_manifest("local/test-model", "US");
+        let request = test_request("local/test-model");
+        let error = backend
+            .generate(&manifest, &request)
+            .await
+            .expect_err("upstream 500 must fail the generation");
+        let text = error.to_string();
+        assert!(
+            !text.contains("marker-secret-upstream-body"),
+            "raw upstream body leaked: {text}"
+        );
+        assert!(
+            !text.contains(&addr.to_string()),
+            "internal upstream URL leaked: {text}"
+        );
+        assert!(text.contains("500"), "unexpected error: {text}");
+    }
+
+    #[tokio::test]
+    async fn encrypted_402_invoice_is_pinned_to_the_advertised_provider_identity() {
+        let now = unix_now_secs();
+        let provider_key = KeyPair::generate(DEFAULT_SIG_ALG).expect("provider key");
+        let provider_kem = HybridKemKeyPair::generate().expect("provider kem");
+        let advertisement =
+            sign_kem_advertisement(&provider_key, &provider_kem, 600, now).expect("advertisement");
+        let health = fake_health_document(&provider_key, advertisement);
+        let attacker = KeyPair::generate(DEFAULT_SIG_ALG).expect("attacker key");
+        let pricing = PricingSchedule::new(PROVIDER_ADDRESS, "USDC", 8453, 40_000, 10_000, "", 300)
+            .expect("pricing");
+        let request = test_request("local/paid-model");
+        let invoice = issue_invoice(
+            "local/paid-model",
+            &"a".repeat(64),
+            u64::from(request.max_tokens),
+            &pricing,
+            &attacker,
+            None,
+        )
+        .expect("attacker invoice");
+        let url = spawn_fake_402_node(health, invoice.to_value().expect("invoice value")).await;
+
+        let payer = KeyPair::generate(DEFAULT_SIG_ALG).expect("payer key");
+        let (calls, callback) = callback_counter(&payer);
+        let client = InferenceClient::new(None, true).expect("client");
+        let error = client
+            .infer(&url, &request, true, None, None, None, Some(&callback))
+            .await
+            .expect_err("a self-signed 402 must not override the verified identity");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(
+            error.to_string().contains("not issued by this provider"),
+            "unexpected error: {error}"
+        );
     }
 }

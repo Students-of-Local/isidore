@@ -153,9 +153,18 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+## Open Standard Specification
+
+Isidore is designed as an open, language-neutral standard so independent teams can build interoperable implementations in Rust, Go, TypeScript, Python, Swift, or Zig:
+
+- [Isidore Open Standard Specification (RFC 2119)](spec/ISIDORE-SPEC-v1.md): Normative wire, cryptographic (`ed25519` `verify_strict`, FIPS 204 `ml-dsa-65`, hybrid `ed25519+ml-dsa-65`, IETF `draft-connolly-cfrg-xwing-kem` `ek_M || ek_X` E2EE, PQ TLS 1.3 `X25519MLKEM768`, parallel `blake3` Merkle trees), compliance lattice, and HTTP 402 + EIP-681 requirements.
+- [Conformance & Certification Guide](spec/CONFORMANCE.md): Three-level certification matrix and mandatory negative/fail-closed test suite for independent implementations.
+- [Machine-Readable JSON Schemas (Draft 2020-12)](spec/schemas/): Formal schemas for manifests, policy rulepacks, zero-PII attestation tokens, signed KEM advertisements, HTTP 402 invoices, payment proofs, and signed peer announcements.
+- [Cross-Language Conformance Vectors](spec/conformance_v1.json): Byte-for-byte test vectors enforced in CI.
+
 ## Documentation
 
-- [Wire Protocol Specification (v1)](docs/PROTOCOL.md): Versioned HTTP routes, `/v1/capabilities`, post-quantum `ml-dsa-65` and hybrid `ed25519+ml-dsa-65` encoding, Merkle math, EIP-681 invoices, and error codes.
+- [Wire Protocol Overview](docs/PROTOCOL.md): Versioned HTTP routes, `/v1/capabilities`, post-quantum `ml-dsa-65` and hybrid `ed25519+ml-dsa-65` encoding, Merkle math, EIP-681 invoices, and error codes.
 - [Security Policy](SECURITY.md): Vulnerability reporting, v3 security invariants, and honest threat-model limits.
 - [Architecture](docs/ARCHITECTURE.md): Merkle chunking, wire protocol, and zero-PII attestation flow.
 - [P2P Inference and Crypto Payments](docs/INFERENCE.md): HTTP 402 settlement, EIP-681 URIs, ETH/USDC JSON-RPC verification, and replay defense.

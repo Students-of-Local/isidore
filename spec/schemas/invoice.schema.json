@@ -1,0 +1,134 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:isidore:schema:invoice:v1",
+  "title": "Isidore HTTP 402 Inference Invoice",
+  "description": "Wire form of InferenceInvoice as produced by InferenceInvoice::to_value in crates/isidore-payments/src/invoice.rs. A provider-signed quote binds one model, one Merkle root, one token budget, one EVM recipient, one amount and one expiry window.",
+  "$comment": "The provider signature covers the signable subset of this document: invoice_id, model_id, merkle_root, max_tokens, recipient_address, asset, chain_id, amount_atomic, token_contract, issued_at, expires_at, provider_public_key, sig_alg when it is not ed25519, and min_block_number when it is greater than zero. It does NOT cover signature, invoice_hash or eip681_uri. invoice_hash is derived as 0x followed by lowercase keccak256(invoice_id), so it is transitively bound to the signed invoice_id. min_block_number MUST be pinned before signing and the invoice MUST be re-signed if it changes. A usable invoice has expires_at greater than issued_at; a zero-second TTL produces an invoice that is expired on arrival. eip681_uri MUST equal the URI derived from recipient_address, asset, chain_id, amount_atomic and token_contract.",
+  "type": "object",
+  "required": [
+    "invoice_id",
+    "model_id",
+    "merkle_root",
+    "max_tokens",
+    "recipient_address",
+    "asset",
+    "chain_id",
+    "amount_atomic",
+    "token_contract",
+    "issued_at",
+    "expires_at",
+    "provider_public_key",
+    "signature",
+    "invoice_hash",
+    "eip681_uri"
+  ],
+  "properties": {
+    "invoice_id": {
+      "type": "string",
+      "pattern": "^inv_[0-9a-f]{24}$",
+      "description": "Opaque invoice identifier generated from 12 random bytes."
+    },
+    "model_id": {
+      "$ref": "#/$defs/modelId"
+    },
+    "merkle_root": {
+      "$ref": "#/$defs/digestLower",
+      "description": "Lowercase hex Merkle root of the model manifest the quote is bound to."
+    },
+    "max_tokens": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 18446744073709551615,
+      "description": "Maximum completion tokens the quote covers. A request exceeding this value MUST be rejected."
+    },
+    "recipient_address": {
+      "$ref": "#/$defs/evmAddress"
+    },
+    "asset": {
+      "type": "string",
+      "enum": ["ETH", "USDC"]
+    },
+    "chain_id": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18446744073709551615,
+      "description": "EVM chain id the payment must settle on."
+    },
+    "amount_atomic": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18446744073709551615,
+      "description": "Exact amount due in atomic units. Canonical emission is a JSON integer; the reference encoder rejects values above 18446744073709551615 because they cannot be represented in canonical JSON."
+    },
+    "token_contract": {
+      "type": "string",
+      "pattern": "^$|^0x[0-9a-fA-F]{40}$",
+      "description": "ERC-20 token contract for token settlements. Empty for native ETH and for chains without a resolved USDC contract."
+    },
+    "issued_at": {
+      "type": "integer",
+      "minimum": -9223372036854775808,
+      "maximum": 9223372036854775807
+    },
+    "expires_at": {
+      "type": "integer",
+      "minimum": -9223372036854775808,
+      "maximum": 9223372036854775807,
+      "description": "Unix expiry. An invoice is expired when expires_at is less than or equal to the verification time."
+    },
+    "provider_public_key": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9+/]+={0,2}$",
+      "description": "Standard base64 provider public key. Decoded length is 32 bytes for ed25519, 1952 bytes for ml-dsa-65 and 1984 bytes for ed25519+ml-dsa-65."
+    },
+    "sig_alg": {
+      "type": "string",
+      "enum": ["ed25519", "ml-dsa-65", "ed25519+ml-dsa-65"],
+      "default": "ed25519",
+      "description": "Provider signature algorithm. Omitted when equal to ed25519."
+    },
+    "signature": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9+/]+={0,2}$",
+      "description": "Standard base64 provider signature over the signable payload."
+    },
+    "invoice_hash": {
+      "type": "string",
+      "pattern": "^0x[0-9a-f]{64}$",
+      "description": "0x followed by lowercase keccak256 of the UTF-8 invoice_id bytes. Bind this value on chain through calldata memo bytes or a trusted payment-router Paid event."
+    },
+    "min_block_number": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18446744073709551615,
+      "description": "First block that may settle this invoice. Omitted when zero. When greater than zero it MUST be included in the signable payload as an integer and covered by the provider signature; the provider MUST pin the floor before signing and MUST re-sign if it changes. A verifier MUST reject a transaction mined before this block and MUST reject a signature that does not cover the floor presented on the wire."
+    },
+    "eip681_uri": {
+      "type": "string",
+      "pattern": "^ethereum:0x[0-9a-fA-F]{40}@[0-9]+(\\?value=[0-9]+|/transfer\\?address=0x[0-9a-fA-F]{40}&uint256=[0-9]+)$",
+      "description": "Derived EIP-681 payment URI. Clients SHOULD recompute and compare it rather than trust it."
+    }
+  },
+  "$defs": {
+    "evmAddress": {
+      "type": "string",
+      "pattern": "^0x[0-9a-fA-F]{40}$",
+      "description": "0x followed by exactly 40 hex characters. Hex case is preserved; EIP-55 checksum encoding is not enforced."
+    },
+    "modelId": {
+      "type": "string",
+      "pattern": "^(?![0-9A-Fa-f]{64}$)(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9._-]{0,63}(/[A-Za-z0-9][A-Za-z0-9._-]{0,63})?$"
+    },
+    "digestLower": {
+      "type": "string",
+      "anyOf": [
+        {
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        {
+          "pattern": "^[0-9a-f]{128}$"
+        }
+      ]
+    }
+  }
+}

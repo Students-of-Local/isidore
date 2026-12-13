@@ -1,0 +1,150 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:isidore:schema:policy-rulepack:v1",
+  "title": "Isidore Compliance Policy Rulepack",
+  "description": "Wire form of PolicyRulepack from crates/isidore-policy/src/rulepack.rs. A rulepack declares jurisdiction scope, frontier thresholds, weight-format rules and attestation requirements. An optional policy_signature block carries a detached signature over the document with that block removed.",
+  "$comment": "Readers MUST ignore unknown non-PII properties. Composition and evaluation semantics are defined by sections 5.2 through 5.5 of ISIDORE-SPEC-v1.md. The file policy/courage-family.json describes a model family bundle and is not a PolicyRulepack; it is not validated by this schema.",
+  "type": "object",
+  "required": ["policy_id"],
+  "properties": {
+    "policy_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Stable rulepack identifier, for example trace-act-hr11301-2026-12."
+    },
+    "version": {
+      "type": "string",
+      "default": "1.0.0"
+    },
+    "title": {
+      "type": "string",
+      "default": ""
+    },
+    "effective_date": {
+      "type": "string",
+      "default": "",
+      "description": "Date string such as 2026-12-09. Composition keeps the lexicographically greatest value."
+    },
+    "source_reference": {
+      "type": "string",
+      "default": "",
+      "description": "Citation of the legal or organizational source."
+    },
+    "fail_closed_on_missing_metadata": {
+      "type": "boolean",
+      "default": true,
+      "description": "When true, missing or non-finite origin, parameter or compute metadata classifies the model as covered."
+    },
+    "require_attestation_for_covered_upload": {
+      "type": "boolean",
+      "default": true
+    },
+    "require_attestation_for_covered_download": {
+      "type": "boolean",
+      "default": true
+    },
+    "refuse_all_covered_models": {
+      "type": "boolean",
+      "default": false,
+      "description": "When true, any covered classification becomes Blocked instead of Covered."
+    },
+    "block_unsafe_weight_formats": {
+      "type": "boolean",
+      "default": true,
+      "description": "When true, any file with format_safe false blocks the transfer."
+    },
+    "allowed_weight_extensions": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "uniqueItems": true,
+      "default": [],
+      "description": "Allow-list of lowercase dot-prefixed extensions. Composition intersects every non-empty list."
+    },
+    "blocked_weight_extensions": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "uniqueItems": true,
+      "default": [],
+      "description": "Deny-list of extensions such as .pkl, .pt or .ckpt. Composition unions these sets."
+    },
+    "covered_origin_countries": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "uniqueItems": true,
+      "default": [],
+      "description": "Country codes compared case-insensitively after uppercase normalization. Composition unions these sets."
+    },
+    "covered_categories": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "uniqueItems": true,
+      "default": [],
+      "description": "Model categories compared lowercase. Composition unions these sets."
+    },
+    "frontier_thresholds": {
+      "$ref": "#/$defs/frontierThresholds"
+    },
+    "minimum_assurance_level": {
+      "type": "string",
+      "enum": ["none", "kyc_l1", "kyc_l2", "institutional"],
+      "default": "kyc_l1",
+      "description": "Minimum Identity Attestation Provider assurance, ranked none < kyc_l1 < kyc_l2 < institutional. Composition takes the strictest rank."
+    },
+    "max_attestation_ttl_seconds": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18446744073709551615,
+      "default": 86400,
+      "description": "Maximum accepted attestation lifetime. Composition takes the minimum."
+    },
+    "policy_signature": {
+      "$ref": "#/$defs/policySignature"
+    }
+  },
+  "$defs": {
+    "frontierThresholds": {
+      "type": "object",
+      "properties": {
+        "min_parameters_billions": {
+          "type": "number",
+          "default": 100.0,
+          "description": "A model meets the frontier parameter threshold when parameters_billions is greater than or equal to this value."
+        },
+        "min_training_flops_exponent": {
+          "type": "number",
+          "default": 26.0,
+          "description": "A model meets the frontier compute threshold when training_flops_exponent is greater than or equal to this value."
+        }
+      }
+    },
+    "policySignature": {
+      "type": "object",
+      "required": ["public_key", "signature"],
+      "properties": {
+        "public_key": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Standard base64 signer public key. When a trusted key set is configured, this key MUST be a member."
+        },
+        "sig_alg": {
+          "type": "string",
+          "enum": ["ed25519", "ml-dsa-65", "ed25519+ml-dsa-65"],
+          "default": "ed25519"
+        },
+        "signature": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Standard base64 signature over the canonical JSON of this document with policy_signature removed."
+        }
+      }
+    }
+  }
+}

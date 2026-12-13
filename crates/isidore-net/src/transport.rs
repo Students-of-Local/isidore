@@ -296,7 +296,11 @@ async fn socks5h_connect(
     }
     let proxy_host = proxy
         .host_str()
-        .ok_or_else(|| NetError::Transport("SOCKS5 proxy URL has no host".to_owned()))?;
+        .ok_or_else(|| NetError::Transport("SOCKS5 proxy URL has no host".to_owned()))?
+        // `Url::host_str` keeps the square brackets around IPv6 literals, but
+        // `lookup_host` needs the bare address (`::1`, not `[::1]`).
+        .trim_start_matches('[')
+        .trim_end_matches(']');
     let proxy_port = proxy.port().unwrap_or(SOCKS5_DEFAULT_PORT);
 
     let target_bytes = target_host.as_bytes();
@@ -661,6 +665,48 @@ mod tests {
         let mut stream = connect_via_socks5h(&proxy_url, ONION, 443, Duration::from_secs(5))
             .await
             .unwrap();
+        let mut ack = [0u8; 2];
+        stream.read_exact(&mut ack).await.unwrap();
+        assert_eq!(&ack, b"ok");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn socks5h_accepts_bracketed_ipv6_proxy_hosts() {
+        let Ok(listener) = TcpListener::bind(("::1", 0)).await else {
+            // Sandboxes without an IPv6 loopback cannot exercise this path.
+            return;
+        };
+        let proxy_port = listener.local_addr().unwrap().port();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut greeting = [0u8; 3];
+            sock.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [0x05, 0x01, 0x00]);
+            sock.write_all(&[0x05, 0x00]).await.unwrap();
+
+            let mut head = [0u8; 5];
+            sock.read_exact(&mut head).await.unwrap();
+            assert_eq!(&head[..4], &[0x05, 0x01, 0x00, 0x03]);
+            let mut host = vec![0u8; usize::from(head[4])];
+            sock.read_exact(&mut host).await.unwrap();
+            assert_eq!(host, ONION.as_bytes());
+            let mut port = [0u8; 2];
+            sock.read_exact(&mut port).await.unwrap();
+            assert_eq!(u16::from_be_bytes(port), 443);
+
+            sock.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x1f, 0x90])
+                .await
+                .unwrap();
+            sock.write_all(b"ok").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        });
+
+        let proxy_url = format!("socks5h://[::1]:{proxy_port}");
+        let mut stream = connect_via_socks5h(&proxy_url, ONION, 443, Duration::from_secs(5))
+            .await
+            .expect("a bracketed IPv6 SOCKS5 proxy host must connect");
         let mut ack = [0u8; 2];
         stream.read_exact(&mut ack).await.unwrap();
         assert_eq!(&ack, b"ok");
