@@ -10,7 +10,7 @@
 //! storage, axum/hyper swarm serving and multi-peer pull, HTTP 402 crypto-paid
 //! E2EE inference, and the OpenAI-compatible local privacy gateway.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -19,23 +19,35 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand, ValueEnum};
-use isidore_crypto::hash::{supported_hash_algorithms, FAST_HASH_ALG};
-use isidore_crypto::kem::{supported_kem_algorithms, HybridKemKeyPair};
-use isidore_crypto::sign::{supported_signature_algorithms, KeyPair, HYBRID_PQ_SIG_ALG};
+use isidore_crypto::hash::{
+    blake3_hex, compute_merkle_root, generate_merkle_proof, supported_hash_algorithms,
+    verify_merkle_proof, FAST_HASH_ALG,
+};
+use isidore_crypto::kem::{
+    open_json, seal_json, supported_kem_algorithms, verify_kem_advertisement, HybridKemKeyPair,
+    SignedKemAdvertisement,
+};
+use isidore_crypto::sign::{
+    sign_payload, supported_signature_algorithms, verify_bytes, verify_payload, KeyPair,
+    DEFAULT_SIG_ALG, HYBRID_PQ_SIG_ALG,
+};
 use isidore_crypto::{DONATION_EVM_ADDRESS, PROTOCOL_VERSION, SUPPORTED_SCHEMA_MAJOR};
-use isidore_net::gossip::PeerGossipTable;
+use isidore_net::gossip::{verify_peer_announcement, PeerGossipTable, SignedPeerAnnouncement};
 use isidore_net::sentinel::{BoundedSentinel, SentinelConfig};
 use isidore_net::transport::pq_tls_key_exchange_names;
 use isidore_payments::evm_rpc::{EvmJsonRpcVerifier, EvmVerifierConfig};
 use isidore_payments::invoice::{
-    create_onchain_tx_proof, create_signed_voucher_proof, InferenceInvoice, PricingSchedule,
-    SignedVoucherVerifier, SpentPaymentStore,
+    create_onchain_tx_proof, create_signed_voucher_proof, verify_invoice_signature,
+    CryptoPaymentProof, InferenceInvoice, PricingSchedule, SignedVoucherVerifier,
+    SpentPaymentStore,
 };
-use isidore_policy::attestation::{open_sqlite as open_revocation_store, TrustedIssuerRegistry};
+use isidore_policy::attestation::{
+    open_sqlite as open_revocation_store, ComplianceAttestationToken, TrustedIssuerRegistry,
+};
 use isidore_policy::ledger::ReceiptLedger;
 use isidore_policy::rulepack::{
-    compose_policies, list_builtin_policies, load_policy_from_path_or_builtin, ModelMetadata,
-    PolicyRulepack, DEFAULT_POLICY_NAME,
+    compose_policies, list_builtin_policies, load_builtin_policy, load_policy_from_path_or_builtin,
+    verify_policy_signature, ModelMetadata, PolicyRulepack, DEFAULT_POLICY_NAME,
 };
 use isidore_scanner::scan_artifact_deep;
 use isidore_server::gateway::{GatewayConfig, GatewayState, OpenAIGatewayServer};
@@ -70,6 +82,31 @@ enum KeyKind {
 enum BackendKind {
     Echo,
     Openai,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ConformanceKind {
+    Manifest,
+    Policy,
+    Attestation,
+    KemAd,
+    Invoice,
+    PaymentProof,
+    PeerAnnouncement,
+}
+
+impl ConformanceKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Manifest => "manifest",
+            Self::Policy => "policy",
+            Self::Attestation => "attestation",
+            Self::KemAd => "kem-ad",
+            Self::Invoice => "invoice",
+            Self::PaymentProof => "payment-proof",
+            Self::PeerAnnouncement => "peer-announcement",
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -447,6 +484,26 @@ enum Commands {
         /// Local store data directory (defaults to `~/.isidore`).
         #[arg(long)]
         data_dir: Option<PathBuf>,
+    },
+
+    /// Run the built-in Isidore Open Standard v1.0 live self-check, or validate
+    /// an external JSON wire object against the reference parsers.
+    Conformance {
+        /// Path to an external JSON wire object to validate.
+        #[arg(long, value_name = "PATH")]
+        verify_file: Option<PathBuf>,
+
+        /// Wire object kind to validate (required with `--verify-file`).
+        #[arg(long, value_enum)]
+        kind: Option<ConformanceKind>,
+
+        /// Pinned base64 public key for signed wire objects.
+        #[arg(long)]
+        pubkey: Option<String>,
+
+        /// Unix timestamp override for deterministic verification (defaults to now).
+        #[arg(long)]
+        now: Option<i64>,
     },
 
     /// Print voluntary EVM donation details for legal and open-source maintenance of Isidore.
@@ -833,6 +890,480 @@ fn cmd_policy_compose(policies: &[String]) -> Result<(), String> {
     let value =
         serde_json::to_value(&composed).map_err(|e| format!("JSON serialization error: {e}"))?;
     print_json(&value)
+}
+
+const MAX_CONFORMANCE_VERIFY_BYTES: u64 = 16 * 1024 * 1024;
+
+const BASE64_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn base64_encode(bytes: &[u8]) -> String {
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let triple = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        encoded.push(BASE64_ALPHABET[((triple >> 18) & 63) as usize] as char);
+        encoded.push(BASE64_ALPHABET[((triple >> 12) & 63) as usize] as char);
+        encoded.push(if chunk.len() > 1 {
+            BASE64_ALPHABET[((triple >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        encoded.push(if chunk.len() > 2 {
+            BASE64_ALPHABET[(triple & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    encoded
+}
+
+fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    let bytes = input.trim().as_bytes();
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return Err("base64 input is empty or not a multiple of four bytes".to_string());
+    }
+    let groups = bytes.len() / 4;
+    let shifts = [18u32, 12, 6, 0];
+    let mut decoded = Vec::with_capacity(groups * 3);
+    for (group, chunk) in bytes.chunks(4).enumerate() {
+        let mut values = [0u8; 4];
+        let mut padding = 0usize;
+        for (slot, &byte) in chunk.iter().enumerate() {
+            values[slot] = match byte {
+                b'A'..=b'Z' => byte - b'A',
+                b'a'..=b'z' => byte - b'a' + 26,
+                b'0'..=b'9' => byte - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                b'=' => {
+                    padding += 1;
+                    0
+                }
+                _ => return Err(format!("invalid base64 byte in group {group}")),
+            };
+        }
+        let first_padding = chunk.iter().position(|byte| *byte == b'=').unwrap_or(4);
+        if padding != 4 - first_padding || (padding > 0 && group + 1 != groups) {
+            return Err("invalid base64 padding".to_string());
+        }
+        let triple = values.iter().zip(shifts).fold(0u32, |acc, (value, shift)| {
+            acc | (u32::from(*value) << shift)
+        });
+        decoded.push((triple >> 16) as u8);
+        if padding < 2 {
+            decoded.push((triple >> 8) as u8);
+        }
+        if padding < 1 {
+            decoded.push(triple as u8);
+        }
+    }
+    Ok(decoded)
+}
+
+fn current_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+fn conformance_small_order() -> Result<(), String> {
+    let mut identity_point = [0u8; 32];
+    identity_point[0] = 1;
+    let mut forged_signature = [0u8; 64];
+    forged_signature[0] = 1;
+    let verified = verify_bytes(
+        b"isidore small-order identity probe",
+        &base64_encode(&forged_signature),
+        &base64_encode(&identity_point),
+        DEFAULT_SIG_ALG,
+    )
+    .map_err(|error| format!("small-order probe failed to run: {error}"))?;
+    if verified {
+        Err("ed25519 verify_strict accepted a small-order identity forgery".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+fn conformance_hybrid_roundtrip() -> Result<(), String> {
+    let keypair = KeyPair::generate(HYBRID_PQ_SIG_ALG).map_err(|error| error.to_string())?;
+    let payload = json!({
+        "probe": "isidore-hybrid-roundtrip",
+        "issued_at": 0,
+        "nested": [1, 2, 3],
+    });
+    let signature = sign_payload(&payload, keypair.private_key_b64(), &keypair.sig_alg)
+        .map_err(|error| error.to_string())?;
+    let verified = verify_payload(
+        &payload,
+        &signature,
+        &keypair.public_key_b64,
+        &keypair.sig_alg,
+    )
+    .map_err(|error| error.to_string())?;
+    if verified {
+        Ok(())
+    } else {
+        Err("hybrid ed25519+ml-dsa-65 signature did not verify".to_string())
+    }
+}
+
+fn conformance_xwing() -> Result<(), String> {
+    let keypair = HybridKemKeyPair::generate().map_err(|error| error.to_string())?;
+    let public_key = base64_decode(&keypair.public_key_b64)?;
+    if public_key.len() != 1216 {
+        return Err(format!(
+            "X-Wing public key is {} bytes, expected 1216",
+            public_key.len()
+        ));
+    }
+    let payload = json!({"probe": "isidore-xwing-roundtrip", "seq": 1});
+    let aad = b"isidore conformance aad";
+    let envelope =
+        seal_json(&payload, &keypair.public_key_b64, aad).map_err(|error| error.to_string())?;
+    let opened = open_json(&envelope, &keypair, aad).map_err(|error| error.to_string())?;
+    if opened != payload {
+        return Err("X-Wing sealed JSON did not round trip".to_string());
+    }
+    if open_json(&envelope, &keypair, b"wrong aad").is_ok() {
+        return Err("X-Wing envelope opened under the wrong AAD".to_string());
+    }
+    Ok(())
+}
+
+fn conformance_merkle() -> Result<(), String> {
+    let leaves: Vec<String> = (0..7u8)
+        .map(|index| blake3_hex(format!("isidore-leaf-{index}").as_bytes()))
+        .collect();
+    let root = compute_merkle_root(&leaves, FAST_HASH_ALG).map_err(|error| error.to_string())?;
+    let index = 4usize;
+    let proof =
+        generate_merkle_proof(&leaves, index, FAST_HASH_ALG).map_err(|error| error.to_string())?;
+    let verified = verify_merkle_proof(&leaves[index], &proof, &root, FAST_HASH_ALG)
+        .map_err(|error| error.to_string())?;
+    if verified {
+        Ok(())
+    } else {
+        Err("BLAKE3 Merkle inclusion proof did not verify".to_string())
+    }
+}
+
+fn conformance_pq_tls() -> Result<(), String> {
+    let names = pq_tls_key_exchange_names();
+    if names.contains(&"X25519MLKEM768") {
+        Ok(())
+    } else {
+        Err(format!(
+            "PQ TLS 1.3 does not advertise X25519MLKEM768; groups: {names:?}"
+        ))
+    }
+}
+
+fn conformance_policy_lattice() -> Result<(), String> {
+    let builtins = list_builtin_policies();
+    if builtins.len() != 4 {
+        return Err(format!(
+            "expected 4 built-in policies, found {}",
+            builtins.len()
+        ));
+    }
+    for name in builtins {
+        load_builtin_policy(name)
+            .map_err(|error| format!("built-in policy '{name}' failed to load: {error}"))?;
+    }
+    let trace = load_builtin_policy("trace-act-hr11301").map_err(|error| error.to_string())?;
+    let eu_ai_act = load_builtin_policy("eu-ai-act-gpai").map_err(|error| error.to_string())?;
+    let composed = compose_policies(&[trace, eu_ai_act]).map_err(|error| error.to_string())?;
+    if !composed.policy_id.starts_with("composed:") {
+        return Err(format!(
+            "composed policy id '{}' is not a lattice composition",
+            composed.policy_id
+        ));
+    }
+    Ok(())
+}
+
+fn conformance_checks() -> Vec<Value> {
+    let outcomes = [
+        (
+            "strict_ed25519_small_order_rejection",
+            conformance_small_order(),
+        ),
+        (
+            "hybrid_ed25519_mldsa65_roundtrip",
+            conformance_hybrid_roundtrip(),
+        ),
+        ("xwing_ietf_kem_layout_and_roundtrip", conformance_xwing()),
+        ("blake3_merkle_proof_roundtrip", conformance_merkle()),
+        ("pq_tls13_x25519mlkem768_advertised", conformance_pq_tls()),
+        (
+            "builtin_policy_lattice_composition",
+            conformance_policy_lattice(),
+        ),
+    ];
+    outcomes
+        .into_iter()
+        .map(|(name, outcome)| match outcome {
+            Ok(()) => json!({"name": name, "ok": true}),
+            Err(error) => json!({"name": name, "ok": false, "error": error}),
+        })
+        .collect()
+}
+
+fn cmd_conformance_builtin() -> Result<bool, String> {
+    let checks = conformance_checks();
+    let conformant = checks
+        .iter()
+        .all(|check| check.get("ok").and_then(Value::as_bool).unwrap_or(false));
+    print_json(&json!({
+        "standard": "isidore-v1",
+        "implementation": "rust-isidore-v3",
+        "version": env!("CARGO_PKG_VERSION"),
+        "conformant": conformant,
+        "checks": checks,
+    }))?;
+    Ok(conformant)
+}
+
+fn read_conformance_document(path: &Path) -> Result<Value, String> {
+    let metadata = fs::metadata(path)
+        .map_err(|error| format!("cannot read wire object '{}': {error}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "wire object '{}' is not a regular file",
+            path.display()
+        ));
+    }
+    if metadata.len() > MAX_CONFORMANCE_VERIFY_BYTES {
+        return Err(format!(
+            "wire object '{}' is {} bytes, above the {} byte conformance limit",
+            path.display(),
+            metadata.len(),
+            MAX_CONFORMANCE_VERIFY_BYTES
+        ));
+    }
+    let raw = fs::read(path)
+        .map_err(|error| format!("cannot read wire object '{}': {error}", path.display()))?;
+    if raw.len() as u64 > MAX_CONFORMANCE_VERIFY_BYTES {
+        return Err(format!(
+            "wire object '{}' grew past the {} byte conformance limit while reading",
+            path.display(),
+            MAX_CONFORMANCE_VERIFY_BYTES
+        ));
+    }
+    serde_json::from_slice(&raw)
+        .map_err(|error| format!("invalid JSON in '{}': {error}", path.display()))
+}
+
+fn is_lower_hex(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn is_evm_tx_hash(value: &str) -> bool {
+    value.len() == 66 && value.starts_with("0x") && is_lower_hex(&value[2..])
+}
+
+fn is_voucher_id(value: &str) -> bool {
+    value.len() == 28 && value.starts_with("vch_") && is_lower_hex(&value[4..])
+}
+
+fn validate_payment_proof_structure(proof: &CryptoPaymentProof) -> Vec<String> {
+    let mut errors = Vec::new();
+    if proof.invoice_id.trim().is_empty() {
+        errors.push("payment proof invoice_id is empty".to_string());
+    }
+    if proof.chain_id == 0 {
+        errors.push("payment proof chain_id must be a positive EVM chain id".to_string());
+    }
+    if !matches!(proof.asset.as_str(), "ETH" | "USDC") {
+        errors.push(format!(
+            "payment proof asset '{}' is not ETH or USDC",
+            proof.asset
+        ));
+    }
+    match proof.method.as_str() {
+        "onchain_tx" => {
+            if !is_evm_tx_hash(&proof.tx_hash) {
+                errors.push(
+                    "onchain_tx payment proof requires a 0x-prefixed 32-byte lowercase tx_hash"
+                        .to_string(),
+                );
+            }
+            if !proof.voucher_id.is_empty()
+                || !proof.payer_public_key.is_empty()
+                || !proof.signature.is_empty()
+            {
+                errors.push("onchain_tx payment proof must not carry voucher fields".to_string());
+            }
+        }
+        "signed_voucher" => {
+            if !proof.tx_hash.is_empty() {
+                errors.push("signed_voucher payment proof must not carry a tx_hash".to_string());
+            }
+            if !is_voucher_id(&proof.voucher_id) {
+                errors.push("signed_voucher payment proof requires a vch_ identifier".to_string());
+            }
+            if proof.payer_public_key.trim().is_empty() || proof.signature.trim().is_empty() {
+                errors.push(
+                    "signed_voucher payment proof requires a payer public key and signature"
+                        .to_string(),
+                );
+            }
+        }
+        other => errors.push(format!("unsupported payment proof method '{other}'")),
+    }
+    errors
+}
+
+fn conformance_verify_document(
+    kind: ConformanceKind,
+    value: Value,
+    pubkey: Option<&str>,
+    now: i64,
+) -> Result<(), Vec<String>> {
+    match kind {
+        ConformanceKind::Manifest => {
+            let manifest: ModelManifest = serde_json::from_value(value)
+                .map_err(|error| vec![format!("malformed manifest JSON: {error}")])?;
+            let mut errors = Vec::new();
+            if let Some(pin) = pubkey {
+                if manifest.publisher_public_key.trim() != pin.trim() {
+                    errors.push(
+                        "manifest publisher_public_key does not match the pinned --pubkey"
+                            .to_string(),
+                    );
+                }
+            }
+            match manifest.verify_structure_and_signature(None) {
+                Ok(()) => {}
+                Err(mut failures) => errors.append(&mut failures),
+            }
+            if errors.is_empty() {
+                Ok(())
+            } else {
+                Err(errors)
+            }
+        }
+        ConformanceKind::Policy => {
+            let _policy: PolicyRulepack = serde_json::from_value(value.clone())
+                .map_err(|error| vec![format!("malformed policy JSON: {error}")])?;
+            let mut errors = Vec::new();
+            let signed = value.get("policy_signature").is_some();
+            if signed || pubkey.is_some() {
+                let trusted = pubkey.map(|pin| {
+                    let mut set = BTreeSet::new();
+                    set.insert(pin.trim().to_string());
+                    set
+                });
+                if let Err(error) = verify_policy_signature(&value, trusted.as_ref()) {
+                    errors.push(error.to_string());
+                }
+            }
+            if errors.is_empty() {
+                Ok(())
+            } else {
+                Err(errors)
+            }
+        }
+        ConformanceKind::Attestation => {
+            let token = ComplianceAttestationToken::from_json_strict(&value)
+                .map_err(|error| vec![error.to_string()])?;
+            let mut errors = Vec::new();
+            if let Some(pin) = pubkey {
+                let verified = verify_payload(
+                    &token.signable_payload(),
+                    &token.signature,
+                    pin.trim(),
+                    &token.sig_alg,
+                )
+                .map_err(|error| {
+                    vec![format!(
+                        "attestation signature check failed to run: {error}"
+                    )]
+                })?;
+                if !verified {
+                    errors.push(
+                        "attestation signature failed against the pinned --pubkey".to_string(),
+                    );
+                }
+            }
+            if errors.is_empty() {
+                Ok(())
+            } else {
+                Err(errors)
+            }
+        }
+        ConformanceKind::KemAd => {
+            let advertisement: SignedKemAdvertisement = serde_json::from_value(value)
+                .map_err(|error| vec![format!("malformed kem advertisement JSON: {error}")])?;
+            verify_kem_advertisement(&advertisement, pubkey.map(str::trim), now)
+                .map_err(|error| vec![error.to_string()])
+        }
+        ConformanceKind::Invoice => {
+            let invoice = InferenceInvoice::from_value(value)
+                .map_err(|error| vec![format!("malformed invoice JSON: {error}")])?;
+            let expected = pubkey
+                .map(str::trim)
+                .unwrap_or_else(|| invoice.provider_public_key.trim())
+                .to_string();
+            verify_invoice_signature(&invoice, &expected, Some(now))
+                .map_err(|error| vec![error.to_string()])
+        }
+        ConformanceKind::PaymentProof => {
+            let proof = CryptoPaymentProof::from_value(value)
+                .map_err(|error| vec![format!("malformed payment proof JSON: {error}")])?;
+            let errors = validate_payment_proof_structure(&proof);
+            if errors.is_empty() {
+                Ok(())
+            } else {
+                Err(errors)
+            }
+        }
+        ConformanceKind::PeerAnnouncement => {
+            let announcement: SignedPeerAnnouncement = serde_json::from_value(value)
+                .map_err(|error| vec![format!("malformed peer announcement JSON: {error}")])?;
+            verify_peer_announcement(&announcement, now).map_err(|error| vec![error.to_string()])
+        }
+    }
+}
+
+fn cmd_conformance_verify(
+    path: &Path,
+    kind: ConformanceKind,
+    pubkey: Option<&str>,
+    now: i64,
+) -> Result<bool, String> {
+    let outcome = read_conformance_document(path)
+        .map_err(|error| vec![error])
+        .and_then(|value| conformance_verify_document(kind, value, pubkey, now));
+    let errors = outcome.err().unwrap_or_default();
+    let valid = errors.is_empty();
+    print_json(&json!({
+        "kind": kind.as_str(),
+        "valid": valid,
+        "errors": errors,
+    }))?;
+    Ok(valid)
+}
+
+fn cmd_conformance(
+    verify_file: Option<&Path>,
+    kind: Option<ConformanceKind>,
+    pubkey: Option<&str>,
+    now: Option<i64>,
+) -> Result<bool, String> {
+    let now = now.unwrap_or_else(current_unix);
+    match (verify_file, kind) {
+        (None, None) => cmd_conformance_builtin(),
+        (None, Some(_)) => Err("--kind requires --verify-file <PATH>".to_string()),
+        (Some(_), None) => Err("--verify-file requires --kind <KIND>".to_string()),
+        (Some(path), Some(kind)) => cmd_conformance_verify(path, kind, pubkey, now),
+    }
 }
 
 async fn cmd_serve(
@@ -1505,6 +2036,12 @@ async fn main() -> ExitCode {
         )
         .await
         .map(|()| true),
+        Commands::Conformance {
+            verify_file,
+            kind,
+            pubkey,
+            now,
+        } => cmd_conformance(verify_file.as_deref(), kind, pubkey.as_deref(), now),
         Commands::Donate => cmd_donate().map(|()| true),
     };
 

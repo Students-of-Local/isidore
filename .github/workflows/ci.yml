@@ -28,5 +28,6 @@ jobs:
         run: |
           cargo build --release --bin isid
           ./target/release/isid capabilities
+          ./target/release/isid conformance > /dev/null
           ./target/release/isid policy-compose trace-act-hr11301 eu-ai-act-gpai > /dev/null
           ./target/release/isid donate > /dev/null

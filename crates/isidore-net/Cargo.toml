@@ -3,6 +3,14 @@ name = "isidore-net"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme = "../../README.md"
+description = "Post-quantum peer-to-peer networking: SSRF-safe peer discovery, signed gossip, SOCKS5h transport, and X-Wing KEM key advertisements."
+keywords = ["p2p", "gossip", "ssrf", "post-quantum", "networking"]
+categories = ["network-programming", "cryptography"]
 
 [lints]
 workspace = true

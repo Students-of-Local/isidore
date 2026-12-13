@@ -3,6 +3,14 @@ name = "isidore-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme = "../../README.md"
+description = "Isidore inference servers: OpenAI-compatible gateway, peer swarm transfer, and end-to-end encrypted paid inference."
+keywords = ["inference", "gateway", "swarm", "http", "tls"]
+categories = ["network-programming", "web-programming", "asynchronous"]
 
 [lints]
 workspace = true

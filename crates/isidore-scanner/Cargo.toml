@@ -3,6 +3,14 @@ name = "isidore-scanner"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme = "../../README.md"
+description = "Deep fail-closed security scanner for AI model artifacts: polyglot weights, unsafe pickle and ZIP formats, and format-confusion attacks."
+keywords = ["security", "scanner", "ai", "malware", "safetensors"]
+categories = ["security", "development-tools"]
 
 [lints]
 workspace = true

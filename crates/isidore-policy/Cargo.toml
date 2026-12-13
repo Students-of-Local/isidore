@@ -3,6 +3,14 @@ name = "isidore-policy"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme = "../../README.md"
+description = "Compliance policy rulepacks with fail-closed jurisdiction evaluation, zero-PII attestation tokens, revocation, and receipt ledgers."
+keywords = ["compliance", "policy", "attestation", "privacy", "ai"]
+categories = ["security", "authentication"]
 
 [lints]
 workspace = true
